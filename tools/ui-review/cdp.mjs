@@ -1,7 +1,9 @@
 import fs from 'node:fs';
-const targets = await (await fetch('http://127.0.0.1:8080/json/list')).json();
+const cdpHost = process.env.CDP_HOST || '127.0.0.1:8080';
+const targets = await (await fetch(`http://${cdpHost}/json/list`)).json();
 const target = targets.find(t => t.title === 'SharedJSContext');
-const ws = new WebSocket(target.webSocketDebuggerUrl);
+const wsUrl = target.webSocketDebuggerUrl.replace(/^ws:\/\/[^/]+/, `ws://${cdpHost}`);
+const ws = new WebSocket(wsUrl);
 await new Promise((resolve,reject) => {ws.onopen=resolve;ws.onerror=reject;});
 let id=0; const pending=new Map();
 ws.onmessage = e => {const m=JSON.parse(e.data); if(pending.has(m.id)){const {resolve,reject}=pending.get(m.id); pending.delete(m.id); m.error?reject(m.error):resolve(m.result);}};

@@ -39,15 +39,23 @@
 
 ## 界面预览
 
-| 我的游戏 | PC 游戏 |
+| 掌机管家 · 空间与兼容层 | 掌机管家 · 模拟器与 ROM 雷达 |
 | --- | --- |
-| ![我的游戏](docs/screenshots/library.png) | ![PC 游戏](docs/screenshots/pc.png) |
+| ![掌机管家 · 空间与兼容层](docs/screenshots/toolbox-storage.png) | ![掌机管家 · 模拟器与 ROM 雷达](docs/screenshots/toolbox-radar.png) |
+
+| 掌机管家 · 本地存档时光机 | 掌机管家 · 在线自更新 |
+| --- | --- |
+| ![掌机管家 · 本地存档时光机](docs/screenshots/toolbox-saves.png) | ![掌机管家 · 在线自更新](docs/screenshots/toolbox-updates.png) |
+
+| 我的游戏（含一键存档快照） | 设置（双语 · 熔断开关 · SteamGridDB） |
+| --- | --- |
+| ![我的游戏](docs/screenshots/library.png) | ![设置](docs/screenshots/settings.png) |
 
 | 模拟器中心 | 游戏来源 |
 | --- | --- |
 | ![模拟器中心](docs/screenshots/emulators.png) | ![来源](docs/screenshots/sources.png) |
 
-更多：[Switch 自制游戏、详情、设置与侧栏](docs/screenshots/README.md)。
+更多：[PC 游戏、Switch 自制游戏、详情与 Decky 侧栏（共 14 张 `v0.5.0` 完整预览）](docs/screenshots/README.md)。
 
 ## 当前边界
 
