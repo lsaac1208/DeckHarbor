@@ -4,12 +4,19 @@
 不依赖 decky 环境，可独立测试。
 """
 
+import errno
 import json
 import logging
 import os
 import shutil
+import tempfile
+import threading
+from pathlib import Path
 from typing import Dict, Optional
 
+from library_state import atomic_json
+
+_marks_lock = threading.Lock()
 _log = logging.getLogger("emulator_deploy")
 
 _plugin_dir: Optional[str] = None
@@ -137,7 +144,7 @@ def detect_emulator_executable_recursive(root_dir: str) -> Optional[str]:
             os.path.join(r, f)
             for r, _, files in os.walk(root_dir)
             for f in files
-            if f.lower().endswith(".appimage")
+            if f.lower().endswith(".appimage") and os.path.isfile(os.path.join(r, f))
         )
         for p in hits:
             if not _is_non_emulator_appimage(os.path.basename(p)):
@@ -177,31 +184,31 @@ def load_deploy_marks() -> Dict[str, Dict]:
 def save_deploy_marks(marks: Dict[str, Dict]) -> bool:
     """原子写回标记文件；成功返回 True，失败返回 False（调用方可记录日志）。"""
     try:
-        os.makedirs(os.path.dirname(_mark_file()), exist_ok=True)
-        tmp = _mark_file() + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(marks, f, indent=2, ensure_ascii=False)
-        os.replace(tmp, _mark_file())
+        atomic_json(Path(_mark_file()), marks)
         return True
     except Exception:
         _log.exception("保存部署标记失败: %s", _mark_file())
         return False
 
 
-def mark_deployed(platform: str, install_path: str) -> bool:
+def mark_deployed(platform: str, install_path: str, *, bundled: bool = False) -> bool:
     """记录平台已部署；持久化成功返回 True，否则 False。"""
-    marks = load_deploy_marks()
-    marks[platform] = {"status": "deployed", "install_path": install_path}
-    return save_deploy_marks(marks)
+    with _marks_lock:
+        marks = load_deploy_marks()
+        if bundled and marks.get(platform, {}).get("status") == "user_removed":
+            return False
+        marks[platform] = {"status": "deployed", "install_path": install_path}
+        return save_deploy_marks(marks)
 
 
 def mark_user_removed(platform: str) -> bool:
     """记录用户卸载了平台（部署时跳过，不再自动重拷）；持久化成功返回 True，否则 False。"""
-    marks = load_deploy_marks()
-    prev = marks.get(platform) if isinstance(marks.get(platform), dict) else {}
-    marks[platform] = {"status": "user_removed",
-                       "install_path": prev.get("install_path", "")}
-    return save_deploy_marks(marks)
+    with _marks_lock:
+        marks = load_deploy_marks()
+        previous = marks.get(platform, {})
+        marks[platform] = {"status": "user_removed",
+                           "install_path": previous.get("install_path", "")}
+        return save_deploy_marks(marks)
 
 # ── 状态机 ─────────────────────────
 
@@ -225,38 +232,34 @@ def decide_deploy(platform: str, mark: Optional[Dict], install_path: str) -> str
 # ── 部署执行 ─────────────────────────
 
 def deploy_one(platform: str, install_path: str) -> bool:
-    """拷贝捆绑目录到安装目录：先拷临时目录，成功再 rename（中断不留半成品）。
-
-    拷贝完成后会复查用户标记（大体积拷贝耗时长，期间用户可能卸载该平台），
-    user_removed 则抛 _DeployAborted 中止；部署成功的可执行体强制 +x。
-    """
+    """Validate and stage a bundled emulator before publishing its directory."""
     bundled = bundled_emulator_dir(platform)
     if not bundled:
         return False
-    install_dir = os.path.join(install_path, "Emulators", platform)
-    os.makedirs(os.path.dirname(install_dir), exist_ok=True)
-    tmp = install_dir + ".deploying"
-    shutil.rmtree(tmp, ignore_errors=True)
-    try:
-        shutil.copytree(bundled, tmp)
+    parent = os.path.join(install_path, "Emulators")
+    install_dir = os.path.join(parent, platform)
+    if detect_emulator_executable_recursive(install_dir):
+        return False
+    os.makedirs(parent, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{platform}-deploying-", dir=parent) as staging:
+        staged = os.path.join(staging, platform)
+        shutil.copytree(bundled, staged)
+        exe = detect_emulator_executable_recursive(staged)
+        if not exe:
+            raise ValueError(f"Bundled {platform} emulator has no executable")
+        os.chmod(exe, os.stat(exe).st_mode | 0o111)
         mark = load_deploy_marks().get(platform)
         if isinstance(mark, dict) and mark.get("status") == "user_removed":
             raise _DeployAborted(platform)
-        if os.path.isdir(install_dir):
-            shutil.rmtree(install_dir, ignore_errors=True)
-        os.rename(tmp, install_dir)
-        # 防御性 chmod：bundle 源可能带 0644（历史上 nds/psp 出过），
-        # 不修的话真机 Popen/AddShortcut 启动会失败
-        exe = detect_emulator_executable(install_dir)
-        if exe:
-            try:
-                os.chmod(exe, os.stat(exe).st_mode | 0o111)
-            except OSError:
-                _log.warning("chmod +x 失败: %s", exe)
-        return True
-    except Exception:
-        shutil.rmtree(tmp, ignore_errors=True)
-        raise
+        try:
+            # A directory rename can replace an empty target only. Files from
+            # another deployment or existing user data stay in place.
+            os.rename(staged, install_dir)
+        except OSError as error:
+            if error.errno in (errno.EEXIST, errno.ENOTEMPTY) or os.path.islink(install_dir):
+                raise _DeployAborted(platform) from error
+            raise
+    return True
 
 
 def deploy_missing(install_path: str) -> Dict[str, str]:
@@ -272,10 +275,10 @@ def deploy_missing(install_path: str) -> Dict[str, str]:
             continue
         try:
             if deploy_one(platform, install_path):
-                mark_deployed(platform, install_path)
+                mark_deployed(platform, install_path, bundled=True)
                 result[platform] = "deployed"
             else:
-                result[platform] = "failed"
+                result[platform] = "skipped"
         except _DeployAborted:
             result[platform] = "skipped"  # 拷贝期间用户卸载：尊重 user_removed，不落盘
         except Exception:

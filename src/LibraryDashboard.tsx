@@ -35,11 +35,17 @@ export default function LibraryDashboard({ compact = false }: { compact?: boolea
   }, []);
   useEffect(() => {
     void load();
-    const interval = setInterval(() => void load(), 10000);
-    const changed = () => void load();
+    const changed = () => { if (document.visibilityState !== "hidden") void load(); };
+    const onVisible = () => { if (document.visibilityState === "visible") void load(); };
     window.addEventListener("newfreedeck-installed-changed", changed);
     window.addEventListener("newfreedeck-settings-changed", changed);
-    return () => { ++generation.current; clearInterval(interval); window.removeEventListener("newfreedeck-installed-changed", changed); window.removeEventListener("newfreedeck-settings-changed", changed); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      ++generation.current;
+      window.removeEventListener("newfreedeck-installed-changed", changed);
+      window.removeEventListener("newfreedeck-settings-changed", changed);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [load]);
   const visible = useMemo(() => selectLibraryGames(games, query, filter, platform, sort), [games, query, filter, platform, sort]);
   const platforms = useMemo(() => [...new Set(games.filter(g => !g.game_id.endsWith("_emulator")).map(g => g.platform || "pc"))].sort(), [games]);
@@ -97,6 +103,6 @@ export default function LibraryDashboard({ compact = false }: { compact?: boolea
         </div>
       </div>)}
     </div>
-    {showPlaytime && <p className="nfd-muted" style={{ marginTop: 20 }}>游玩时长从本版本启用后累计，约每 10 秒更新；设备休眠期间不计时。</p>}
+    {showPlaytime && <p className="nfd-muted" style={{ marginTop: 20 }}>游玩时长从本版本启用后累计，回到此页面或安装变化后刷新；设备休眠期间不计时。</p>}
   </div>;
 }

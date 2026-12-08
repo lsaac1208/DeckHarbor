@@ -4,6 +4,7 @@ const config = deckyPlugin({});
 // Decky cache-busts index.js on reload. Keep all plugin code in that entry so
 // partial updates and cached child modules cannot mix different releases.
 config.output.inlineDynamicImports = true;
+config.output.sourcemap = false;
 config.plugins.push({
   name: "check-decky-entry",
   generateBundle(_options, bundle) {

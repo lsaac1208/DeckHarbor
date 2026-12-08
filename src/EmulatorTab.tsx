@@ -86,6 +86,40 @@ function getCoverUrl(item: CatalogItem | null | undefined): string {
   return String(item?.cover_url || "").trim();
 }
 
+function MosaicImage({ src, eager }: { src: string; eager: boolean }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return null;
+  return (
+    <img
+      className="freedeck-library-collection-card-mosaic-image"
+      src={src}
+      alt=""
+      loading={eager ? "eager" : "lazy"}
+      decoding="async"
+      referrerPolicy="no-referrer"
+      onError={(event) => {
+        setFailed(true);
+        event.currentTarget.parentElement?.classList.add("is-static");
+      }}
+    />
+  );
+}
+
+function PlatformBadgeImage({ src, className }: { src: string; className: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return null;
+  return (
+    <img
+      className={className}
+      src={src}
+      alt=""
+      decoding="async"
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
 function CollectionCard(props: {
   entry: EmulatorCollectionEntry;
   buttonRef?: ((node: HTMLDivElement | null) => void) | null;
@@ -96,6 +130,7 @@ function CollectionCard(props: {
   const focusClassName = useMemo(() => getLibraryFocusClassName(), []);
   const sampleTiles = useMemo(() => {
     return props.entry.samples.slice(0, COLLECTION_OVERVIEW_REQUEST_PAGE_SIZE).map((sample, index) => ({
+      index,
       key: `${props.entry.mode}:${sample.game_id || sample.title || index}`,
       url: getCoverUrl(sample),
       opacity: Math.max(0.48, 0.94 - index * 0.04),
@@ -149,14 +184,7 @@ function CollectionCard(props: {
                       style={{ opacity: tile.opacity }}
                     >
                       {tile.url ? (
-                        <img
-                          className="freedeck-library-collection-card-mosaic-image"
-                          src={tile.url}
-                          alt=""
-                          loading="eager"
-                          decoding="async"
-                          referrerPolicy="no-referrer"
-                        />
+                        <MosaicImage src={tile.url} eager={tile.index < 4} />
                       ) : null}
                     </div>
                   ))
@@ -173,10 +201,9 @@ function CollectionCard(props: {
               className={`freedeck-library-collection-card-platform-badge${props.entry.mode === "fc" ? " is-fc-badge" : ""}`}
               aria-hidden="true"
             >
-              <img
+              <PlatformBadgeImage
                 className={`freedeck-library-collection-card-platform-image${props.entry.mode === "fc" ? " is-fc-platform-image" : ""}`}
                 src={`${SERVE_BASE}/${platform.icon}`}
-                referrerPolicy="no-referrer"
               />
             </div>
             <div className="freedeck-library-collection-card-content">

@@ -16,9 +16,14 @@ export default function CatalogSourcesPanel({ onBrowse }: { onBrowse?: (source: 
   }, []);
   useEffect(() => {
     let active = true;
-    const read = () => { if (active) void load().catch(e => active && setError(String(e.message || e))); };
-    read(); const interval = setInterval(read, 5000);
-    return () => { active = false; clearInterval(interval); };
+    const read = () => {
+      if (!active || document.visibilityState === "hidden") return;
+      void load().catch(e => { if (active) setError(String(e.message || e)); });
+    };
+    read();
+    const onVisible = () => { if (document.visibilityState === "visible") read(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { active = false; document.removeEventListener("visibilitychange", onVisible); };
   }, [load, revision]);
   const refresh = async (source: string) => {
     setBusy(source); setError("");

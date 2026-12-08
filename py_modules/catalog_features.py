@@ -50,17 +50,18 @@ class CatalogFeatures:
         self._catalog_grouped.clear()
 
     def _catalog_changed(self, key, items):
-        if key == 'all':
-            self._catalog_legacy = items
-        elif key.startswith('source-'):
-            # Source refresh can complete while initialization is still reading other caches.
-            if not hasattr(self, '_catalog_public'):
-                self._catalog_public = {}
-            self._catalog_public[key[7:]] = items
-        elif key.startswith('platform-'):
-            self._platform_cache[key[9:]] = items
-        if hasattr(self, '_catalog_public') and hasattr(self, '_catalog_legacy'):
-            self._rebuild_catalog()
+        if items is not None:
+            if key == 'all':
+                self._catalog_legacy = items
+            elif key.startswith('source-'):
+                # Source refresh can complete while initialization is still reading other caches.
+                if not hasattr(self, '_catalog_public'):
+                    self._catalog_public = {}
+                self._catalog_public[key[7:]] = items
+            elif key.startswith('platform-'):
+                self._platform_cache[key[9:]] = items
+            if hasattr(self, '_catalog_public') and hasattr(self, '_catalog_legacy'):
+                self._rebuild_catalog()
         try:
             emit = getattr(decky, 'emit', None) or getattr(decky, 'emit_event', None)
             if emit:
@@ -168,9 +169,17 @@ class CatalogFeatures:
         return ok({'date':'本地缓存 + 后台更新', 'total':len(self._catalog_items)})
 
     async def _close_catalog(self):
-        cache=getattr(self,'_catalog_refresh_cache',None)
+        cache = getattr(self, '_catalog_refresh_cache', None)
+        tasks = set(getattr(self, '_catalog_group_tasks', {}).values())
+        tasks.update(getattr(self, '_catalog_event_tasks', set()))
+        for task in tasks:
+            task.cancel()
         if cache:
-            await cache.close()
-        tasks=list(getattr(self,'_catalog_group_tasks',{}).values())+list(getattr(self,'_catalog_event_tasks',set()))
+            tasks.add(asyncio.create_task(cache.close()))
         if tasks:
-            await asyncio.gather(*tasks,return_exceptions=True)
+            done, _ = await asyncio.wait(tasks, timeout=0.75)
+            for task in done:
+                if not task.cancelled():
+                    error = task.exception()
+                    if error is not None:
+                        decky.logger.warning("Catalog shutdown task failed: %s", error)

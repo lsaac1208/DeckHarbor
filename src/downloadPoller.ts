@@ -14,22 +14,35 @@ export function getDownloadPoller(): DownloadPoller {
   return _poller;
 }
 
+const POLL_FAILURE_LIMIT = 8;
+const POLL_BACKOFF_AFTER = 10;
+const POLL_SLOW_EVERY_TICKS = 5;
+
 class DownloadPoller {
   private _intervals = new Map<string, ReturnType<typeof setInterval>>();
   private _polling = new Set<string>();
   private _importing = new Map<string, boolean>(); // 防重复导入
   private _doneNotified = new Set<string>();       // 已完成已弹 toast
+  private _failStreak = new Map<string, number>();
+  private _stall = new Map<string, { cursor: string; count: number; skipped: number }>();
 
   /** 开始轮询一个下载任务 */
   addTask(taskId: string, coverUrl?: string) {
     if (this._intervals.has(taskId)) return;
     const id = setInterval(async () => {
       if (this._polling.has(taskId)) return;
+      const idle = this._stall.get(taskId);
+      if (idle && idle.count >= POLL_BACKOFF_AFTER) {
+        idle.skipped += 1;
+        if (idle.skipped < POLL_SLOW_EVERY_TICKS) return;
+        idle.skipped = 0;
+      }
       this._polling.add(taskId);
       try {
         const poll = await downloadPoll({ task_id: taskId });
         if (this._intervals.get(taskId) !== id) return;
         if (poll?.status === "success" && poll.data) {
+          this._failStreak.delete(taskId);
           const data = poll.data as any;
           upsertDownload(data, coverUrl);
 
@@ -48,10 +61,17 @@ class DownloadPoller {
           // 完成后处理
           if (this._isAllDone(data)) {
             this._stopPolling(taskId);
+            this._stall.delete(taskId);
             this._handleTaskDone(taskId, data);
+          } else {
+            this._noteIdleProgress(taskId, data);
           }
+        } else if (this._intervals.get(taskId) === id) {
+          this._notePollFailure(taskId);
         }
-      } catch { /* 下次轮询重试 */ }
+      } catch {
+        if (this._intervals.get(taskId) === id) this._notePollFailure(taskId);
+      }
       finally { this._polling.delete(taskId); }
     }, 1000);
     this._intervals.set(taskId, id);
@@ -98,11 +118,26 @@ class DownloadPoller {
     }
   }
 
+  /** 没有进行中的任务时停掉残留计时器。页面卸载时调用，进行中的下载继续轮询。 */
+  stopIfIdle() {
+    const active = new Set(
+      getDownloadQueue()
+        .filter((task) => task.status !== "paused" && !this._isAllDone(task))
+        .map((task) => task.task_id),
+    );
+    for (const taskId of [...this._intervals.keys()]) {
+      if (!active.has(taskId)) this._stopPolling(taskId);
+    }
+  }
+
   destroy() {
     for (const id of this._intervals.keys()) clearInterval(this._intervals.get(id));
     this._intervals.clear();
+    this._polling.clear();
     this._importing.clear();
     this._doneNotified.clear();
+    this._failStreak.clear();
+    this._stall.clear();
   }
 
   /* ═══ 内部 ═══ */
@@ -110,6 +145,34 @@ class DownloadPoller {
   private _stopPolling(taskId: string) {
     const id = this._intervals.get(taskId);
     if (id) { clearInterval(id); this._intervals.delete(taskId); }
+    this._failStreak.delete(taskId);
+  }
+
+  private _notePollFailure(taskId: string) {
+    const next = (this._failStreak.get(taskId) || 0) + 1;
+    this._failStreak.set(taskId, next);
+    if (next < POLL_FAILURE_LIMIT) return;
+    this._stopPolling(taskId);
+    this._stall.delete(taskId);
+    const existing = getDownloadQueue().find((task) => task.task_id === taskId);
+    if (existing) {
+      upsertDownload({ ...existing, status: "failed", error: existing.error || "下载状态连续获取失败" } as any);
+    }
+    toaster.toast({ title: "下载任务", body: "下载状态连续失败，已停止自动刷新" });
+  }
+
+  private _noteIdleProgress(taskId: string, data: any) {
+    if (data?.status === "paused") {
+      this._stall.delete(taskId);
+      return;
+    }
+    const cursor = [data?.status, data?.completed, data?.progress, data?.extract_status, data?.extract_progress, data?.import_status].join("|");
+    const prev = this._stall.get(taskId);
+    if (!prev || prev.cursor !== cursor || data?.speed) {
+      this._stall.set(taskId, { cursor, count: 0, skipped: 0 });
+      return;
+    }
+    prev.count += 1;
   }
 
   private _isAllDone(t: any): boolean {

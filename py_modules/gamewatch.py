@@ -7,7 +7,11 @@ from pathlib import Path
 
 def process_snapshot(proc_root='/proc'):
     records = []
-    for proc in Path(proc_root).iterdir():
+    try:
+        processes = list(Path(proc_root).iterdir())
+    except FileNotFoundError:
+        return records
+    for proc in processes:
         if not proc.name.isdigit() or int(proc.name) == os.getpid(): continue
         try:
             args = [a.decode(errors='replace') for a in (proc / 'cmdline').read_bytes().split(b'\0') if a]
@@ -50,16 +54,17 @@ class GameWatch:
         if self._task is None: self._task = asyncio.create_task(self._loop())
 
     async def stop(self):
-        if self._task:
-            self._task.cancel()
-            try: await self._task
-            except asyncio.CancelledError: pass
-            self._task = None
-        if self._on_observe: self._on_observe(set())
         pending = list(self._callbacks.values())
-        for task in pending: task.cancel()
-        if pending: await asyncio.gather(*pending, return_exceptions=True)
+        if self._task:
+            pending.append(self._task)
+            self._task = None
+        for task in pending:
+            task.cancel()
         self._callbacks.clear()
+        if pending:
+            await asyncio.wait(pending, timeout=0.75)
+        if self._on_observe:
+            await asyncio.to_thread(self._on_observe, set())
 
     async def _loop(self):
         while True:

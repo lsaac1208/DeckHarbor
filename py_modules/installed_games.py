@@ -18,6 +18,15 @@ def _json_path() -> str:
     return os.path.join(home, ".local", "share", "NewFreedeck", "installed_games.json")
 
 
+def installed_games_stamp() -> tuple[str, int, int, int] | None:
+    path = _json_path()
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return path, stat.st_mtime_ns, stat.st_ino, stat.st_size
+
+
 def load_installed_games() -> list[dict]:
     """读取 installed_games.json，返回游戏列表（不含 _migrated 标记）。"""
     path = _json_path()
@@ -107,10 +116,11 @@ def validate_games(games: list[dict]) -> list[dict]:
             continue
         # Preserve disconnected/empty storage records so users can repair or remove them.
         try:
-            if not any(os.scandir(install_dir)):
-                valid.append(dict(g, available=False))
-                continue
-        except Exception:
+            with os.scandir(install_dir) as entries:
+                if not any(entries):
+                    valid.append(dict(g, available=False))
+                    continue
+        except OSError:
             valid.append(dict(g, available=False))
             continue
         valid.append(dict(g, available=True))

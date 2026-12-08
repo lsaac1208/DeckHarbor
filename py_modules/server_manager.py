@@ -51,7 +51,7 @@ class LocalServer:
         if self._runner is not None:
             return self.base_url
 
-        self._runner = web.AppRunner(self.app())
+        self._runner = web.AppRunner(self.app(), shutdown_timeout=1.5, access_log=None)
         await self._runner.setup()
         self._site = web.TCPSite(self._runner, self._host, self._port)
         await self._site.start()

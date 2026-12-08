@@ -2,8 +2,13 @@
 使用 vdf 模块正确读写 shortcuts.vdf，不破坏已有条目。"""
 
 import os
+import stat
 import struct
-from typing import Any, List, Optional
+import tempfile
+import threading
+from typing import List, Optional
+
+_SHORTCUTS_LOCK = threading.Lock()
 
 
 def _steam_user_dir() -> str:
@@ -66,6 +71,31 @@ def _app_id(exe: str, name: str) -> int:
     return (crc ^ 0xFFFFFFFF) | 0x80000000
 
 
+def write_shortcuts(path: str, data: dict) -> None:
+    from vdf import binary_dump
+
+    directory = os.path.dirname(os.path.abspath(path))
+    try:
+        existing = os.stat(path)
+    except FileNotFoundError:
+        existing = None
+    owner = existing if existing is not None else os.stat(directory)
+    mode = stat.S_IMODE(existing.st_mode) if existing is not None else 0o644
+    fd, temporary = tempfile.mkstemp(prefix=".shortcuts-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            binary_dump(data, file)
+            if os.geteuid() == 0:
+                os.fchown(file.fileno(), owner.st_uid, owner.st_gid)
+            os.fchmod(file.fileno(), mode)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def upsert_shortcut(
     app_name: str = "",
     exe: str = "",
@@ -75,8 +105,6 @@ def upsert_shortcut(
     icon: str = "",
 ) -> int:
     """创建 Steam 快捷方式。返回 AppID。使用 vdf 模块正确读写。"""
-    from vdf import binary_load, binary_dump
-
     user_dir = _find_user_dir()
     if not user_dir:
         raise RuntimeError("未找到 Steam 用户数据目录")
@@ -90,19 +118,28 @@ def upsert_shortcut(
     grid_dir = os.path.join(config_dir, "grid")
     os.makedirs(grid_dir, exist_ok=True)
 
-    # 读取已有快捷方式
+    with _SHORTCUTS_LOCK:
+        _update_shortcut(vdf_path, appid_signed, app_name, exe, start_dir, launch_options, tags, icon)
+    return appid
+
+
+def _update_shortcut(vdf_path, appid_signed, app_name, exe, start_dir, launch_options, tags, icon):
+    from vdf import binary_load
+
     try:
-        if os.path.exists(vdf_path):
-            with open(vdf_path, "rb") as f:
-                data = binary_load(f)
-        else:
-            data = {}
-    except Exception:
+        file = open(vdf_path, "rb")
+    except FileNotFoundError:
         data = {}
+    else:
+        with file:
+            try:
+                data = binary_load(file, raise_on_remaining=True) if os.fstat(file.fileno()).st_size else {}
+            except Exception as error:
+                raise ValueError("无法解析现有 shortcuts.vdf") from error
 
     shortcuts = data.get("shortcuts", {})
     if not isinstance(shortcuts, dict):
-        shortcuts = {}
+        raise ValueError("现有 shortcuts.vdf 格式无效")
 
     # 检查是否已存在（按 appid 匹配）
     existing_idx = None
@@ -152,8 +189,4 @@ def upsert_shortcut(
     shortcuts[str(new_idx)] = entry
     data["shortcuts"] = shortcuts
 
-    # 写入
-    with open(vdf_path, "wb") as f:
-        binary_dump(data, f)
-
-    return appid
+    write_shortcuts(vdf_path, data)

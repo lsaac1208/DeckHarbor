@@ -65,14 +65,10 @@ try:
 except Exception as e:
     decky.logger.warning("Rust core not loaded: %s", e)
 
-# 下载引擎（Rust 优先，Python 回退）
 from download_engine import DownloadEngine
+from steam_shortcuts import write_shortcuts
 
-_rust_download = bool(_core)
-if _rust_download:
-    decky.logger.info("download engine: Rust")
-else:
-    decky.logger.info("download engine: Python fallback")
+_rust_download = False
 
 # ── SteamGridDB ───────────────────────────
 
@@ -567,7 +563,7 @@ def _resolve_shortcut_duplicates(shortcuts_path: str, exe_path: str, desired_tit
     if not shortcuts_path or not os.path.exists(shortcuts_path):
         return None
 
-    from vdf import binary_dump, binary_load
+    from vdf import binary_load
 
     normalized_exe = _normalize_shortcut_path(exe_path)
     if not normalized_exe:
@@ -578,7 +574,7 @@ def _resolve_shortcut_duplicates(shortcuts_path: str, exe_path: str, desired_tit
     for attempt in range(3):
         try:
             with open(shortcuts_path, "rb") as fh:
-                data = binary_load(fh)
+                data = binary_load(fh, raise_on_remaining=True)
             break
         except Exception as e:
             last_error = e
@@ -645,8 +641,7 @@ def _resolve_shortcut_duplicates(shortcuts_path: str, exe_path: str, desired_tit
         changed = True
 
     if changed:
-        with open(shortcuts_path, "wb") as fh:
-            binary_dump(data, fh)
+        write_shortcuts(shortcuts_path, data)
 
     return {
         "appid": _shortcut_runtime_appid(preferred_shortcut),
@@ -884,9 +879,9 @@ def _inject_pc_lsfg_prefix(shortcuts_path: str, appid: int) -> dict:
         return {"ok": False, "injected": False, "message": f"lsfg-vk 未检测到（{lsfg_script} / {lsfg_lib}），跳过 LSFG 注入"}
     try:
         from crt_filter import lsfg_launch_prefix as _lsfg_prefix_pc
-        from vdf import binary_load, binary_dump
+        from vdf import binary_load
         with open(shortcuts_path, "rb") as f:
-            vdf_data = binary_load(f)
+            vdf_data = binary_load(f, raise_on_remaining=True)
         found = False
         for _idx, _entry in vdf_data.get("shortcuts", {}).items():
             if isinstance(_entry, dict) and _shortcut_appid_matches(_entry, appid):
@@ -899,8 +894,7 @@ def _inject_pc_lsfg_prefix(shortcuts_path: str, appid: int) -> dict:
                 break
         if not found:
             return {"ok": False, "injected": False, "message": f"appid={appid} 未在 shortcuts.vdf 中找到"}
-        with open(shortcuts_path, "wb") as f:
-            binary_dump(vdf_data, f)
+        write_shortcuts(shortcuts_path, vdf_data)
         return {"ok": True, "injected": True, "message": f"已注入 LSFG 前缀 appid={appid}"}
     except Exception as e:
         return {"ok": False, "injected": False, "message": f"LSFG 注入失败: {e}"}
@@ -1050,6 +1044,14 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         self._store = None
         self._qr = None
         self._server = None
+        self._http_routes = None
+        self._background_tasks: set[asyncio.Task] = set()
+        self._unloading = False
+        self._settings_lock = asyncio.Lock()
+        self._installed_appids_lock = asyncio.Lock()
+        self._installed_appids_cache = None
+        from tianyi_http import BaiduOAuthState
+        self._baidu_oauth_state = BaiduOAuthState()
         self._ok = False
         self._http_ok = False
         self._catalog_grouper = _group_catalog_items
@@ -1065,6 +1067,20 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         self._login_refresh_generation = 0
         self._login_refresh_task: Optional[asyncio.Task] = None
         self._pending_artwork: dict = {}         # appid → {grid, hero, logo} => {data, format}
+
+    def _start_background(self, coroutine) -> asyncio.Task | None:
+        if self._unloading:
+            coroutine.close()
+            return None
+        task = asyncio.create_task(coroutine)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_finished)
+        return task
+
+    def _background_finished(self, task):
+        self._background_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            decky.logger.warning("DeckHarbor background task failed: %s", error)
 
     def _empty_login_state(self, message: str = "") -> dict:
         return {"logged_in": False, "account_name": "", "message": str(message or "")}
@@ -1128,7 +1144,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         if task and not task.done():
             return task
         generation = self._login_refresh_generation
-        self._login_refresh_task = asyncio.create_task(self._refresh_login_cache(generation))
+        self._login_refresh_task = self._start_background(self._refresh_login_cache(generation))
         return self._login_refresh_task
 
     async def _main(self):
@@ -1148,20 +1164,20 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         _setup_plugin_log(sd)
 
         # 游戏目录 + 封面索引 — 后台加载，不阻塞 QR 启动
-        asyncio.create_task(self._load_catalog_async())
+        self._start_background(self._load_catalog_async())
 
         # 下载引擎
         self._engine = DownloadEngine(
             plugin_dir=os.path.dirname(__file__),
             work_dir=os.path.join(_state_dir(), "downloads"),
         )
-        asyncio.create_task(self._init_downloads())
+        self._start_background(self._init_downloads())
 
         # 后台预热所有平台数据
-        asyncio.create_task(self._warm_platform_cache())
+        self._start_background(self._warm_platform_cache())
 
         # 捆绑模拟器后台部署（defaults/emulators → 安装目录）
-        asyncio.create_task(self._deploy_bundled_emulators())
+        self._start_background(self._deploy_bundled_emulators())
 
         # 云盘子系统
         try:
@@ -1183,8 +1199,10 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             self._qr = QrLoginManager(self._store) if self._store else None
             if self._qr:
                 self._server = LocalServer(port=20065)
-                routes = TianyiHttpRoutes(self._qr)
-                routes.setup(self._server.app())
+                self._http_routes = TianyiHttpRoutes(
+                    self._qr, store=self._store, oauth_state=self._baidu_oauth_state,
+                )
+                self._http_routes.setup(self._server.app())
                 await self._server.start()
                 self._http_ok = True
                 decky.logger.info("HTTP server: %s", self._server.base_url)
@@ -1204,7 +1222,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 interval=10.0,
                 on_observe=self._library_history().observe,
             )
-            asyncio.create_task(self._gamewatch.start())
+            self._start_background(self._gamewatch.start())
             decky.logger.info("gamewatch started (interval=10s)")
         except Exception as e:
             decky.logger.error("gamewatch init failed: %s", e)
@@ -1212,18 +1230,40 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         decky.logger.info("_main completed")
 
     async def _unload(self):
-        await self._close_catalog()
-        if self._server:
-            await self._server.stop()
-        if self._engine:
-            self._engine.stop()
-            decky.logger.info("download engine stopped")
-        try:
-            if getattr(self, "_gamewatch", None):
-                await self._gamewatch.stop()
-                decky.logger.info("gamewatch stopped")
-        except Exception:
-            pass
+        started = time.monotonic()
+        self._unloading = True
+        self._http_ok = False
+        tasks = set(self._background_tasks)
+        for task in tasks:
+            task.cancel()
+
+        async def wait_for_background():
+            if tasks:
+                try:
+                    await asyncio.wait_for(asyncio.wait(tasks), timeout=1.5)
+                except asyncio.TimeoutError:
+                    decky.logger.warning("DeckHarbor background shutdown timed out")
+
+        cleanups = [wait_for_background(), self._close_catalog()]
+        for resource, method in (
+            (self._server, "stop"),
+            (self._http_routes, "close"),
+            (self._qr, "close"),
+            (self._engine, "stop"),
+            (getattr(self, "_gamewatch", None), "stop"),
+        ):
+            if resource is not None:
+                cleanups.append(getattr(resource, method)())
+        pending = [asyncio.create_task(cleanup) for cleanup in cleanups]
+        done, expired = await asyncio.wait(pending, timeout=2)
+        for task in expired:
+            task.cancel()
+            task.add_done_callback(self._background_finished)
+        if expired:
+            decky.logger.warning("DeckHarbor resource shutdown timed out")
+        for task in done:
+            self._background_finished(task)
+        decky.logger.info("DeckHarbor _unload finished in %.2fs", time.monotonic() - started)
 
     # ── 云存档自动同步：gamewatch 回调 ─────────────
 
@@ -1328,9 +1368,11 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         """获取百度网盘 OAuth 授权 URL。"""
         try:
             from cloud.baidu.openapi import build_baidu_oauth_authorize_url, FREEDECK_BAIDU_APP_KEY, FREEDECK_BAIDU_REDIRECT_URI
+            state = self._baidu_oauth_state.issue()
             url = build_baidu_oauth_authorize_url(
                 app_key=FREEDECK_BAIDU_APP_KEY,
                 redirect_uri=FREEDECK_BAIDU_REDIRECT_URI,
+                state=state,
             )
             return _ok({"url": url})
         except Exception as e:
@@ -1364,7 +1406,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 account_name="",
                 raw_extra={"app_key": "freedeck", "secret_key": ""},
             )
-            self._session_mgr._store.save(CloudProviderId.BAIDU, cred)
+            self._session_mgr.save(cred)
             return _ok({"access_token": token_data.get("access_token", "")[:20] + "...",
                          "expires_in": token_data.get("expires_in", 0)})
         except Exception as e:
@@ -1584,45 +1626,24 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         return ""
 
     async def _init_downloads(self):
-        """启动下载引擎（Rust 优先，Python 回退）。"""
+        """Start Python aria2 and keep the native extraction engine available."""
         global _rust_download
-        if _rust_download and _core:
-            state_dir = _state_dir()
-            loop = asyncio.get_event_loop()
+        _rust_download = False
+        if _core:
             try:
                 plugin_dir = os.path.dirname(__file__)
-                work_dir = os.path.join(state_dir, "downloads")
-                # 线程池调用，避免 C 函数阻塞事件循环
-                rc = await loop.run_in_executor(
-                    None,
-                    lambda: _core.nfc_download_init(
-                        ctypes.c_char_p(plugin_dir.encode()),
-                        ctypes.c_char_p(work_dir.encode()),
-                    )
-                )
-                if rc == 0:
-                    decky.logger.info("download engine (Rust) ready")
-                    # 不 return —— 同时初始化 Python 引擎作为主引擎
-                else:
-                    decky.logger.warning("Rust download engine init returned %d, falling back", rc)
-            except Exception as e:
-                decky.logger.warning("Rust download engine init failed: %s", e)
-            _rust_download = False
-
-            # 初始化解压引擎（线程池，避免 C 函数阻塞事件循环）
-            try:
-                await loop.run_in_executor(
-                    None,
-                    lambda: _core.nfc_extract_init(ctypes.c_char_p(plugin_dir.encode()))
-                )
+                await asyncio.to_thread(_core.nfc_extract_init, ctypes.c_char_p(plugin_dir.encode()))
                 decky.logger.info("extract engine (Rust) ready")
             except Exception as e:
                 decky.logger.warning("extract engine init failed: %s", e)
 
-        # Python 回退
         try:
             if self._engine:
-                await self._engine.start()
+                active_gids = set()
+                for task in self._downloads.values():
+                    if task.get("status") in {"pending", "resolving", "downloading", "paused"}:
+                        active_gids.update(gid for gid in (task.get("gids") or [task.get("gid")]) if gid)
+                await self._engine.start(active_gids)
                 decky.logger.info("download engine (Python) ready")
         except Exception as e:
             decky.logger.warning("download engine (Python) init failed: %s", e)
@@ -2034,7 +2055,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     # 等 1 秒确保文件刷盘，再触发解压
                     if not task.get("extract_task_id") and not task.get("extract_status"):
                         task["extract_status"] = "queued"
-                        asyncio.create_task(self._delayed_extract(task_id, task))
+                        self._start_background(self._delayed_extract(task_id, task))
                 elif any_failed:
                     task["status"] = "failed"
                     task["error"] = "; ".join(e for e in errors if e) or "下载失败"
@@ -2074,7 +2095,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                                 rust_handled = True
                                 if not task.get("extract_task_id") and not task.get("extract_status"):
                                     task["extract_status"] = "queued"
-                                    asyncio.create_task(self._auto_extract(task_id, task))
+                                    self._start_background(self._auto_extract(task_id, task))
                             elif "Failed" in state:
                                 task["status"] = "failed"
                                 task["error"] = str(f0.get("state", "失败"))
@@ -2085,7 +2106,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                             rust_handled = True
                             if not task.get("extract_task_id") and not task.get("extract_status"):
                                 task["extract_status"] = "queued"
-                                asyncio.create_task(self._auto_extract(task_id, task))
+                                self._start_background(self._auto_extract(task_id, task))
                         elif "Failed" in str(task_state):
                             task["status"] = "failed"
                             task["error"] = str(task_state)
@@ -2115,7 +2136,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 task["progress"] = 100.0
                 if not task.get("extract_task_id") and not task.get("extract_status"):
                     task["extract_status"] = "queued"
-                    asyncio.create_task(self._auto_extract(task_id, task))
+                    self._start_background(self._auto_extract(task_id, task))
             elif aria_status == "error":
                 task["status"] = "failed"
                 task["error"] = str(status.get("errorMessage", "下载失败"))
@@ -2509,16 +2530,15 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 except Exception as e:
                     decky.logger.warning("_auto_import: dedup failed: %s", e)
                 try:
-                    from vdf import binary_load, binary_dump
+                    from vdf import binary_load
                     with open(shortcuts_path, "rb") as f:
-                        vdf_data = binary_load(f)
+                        vdf_data = binary_load(f, raise_on_remaining=True)
                     shortcuts = vdf_data.get("shortcuts", {})
                     for _idx, _entry in shortcuts.items():
                         if isinstance(_entry, dict) and _shortcut_appid_matches(_entry, appid):
                             _entry["LaunchOptions"] = "QT_QPA_PLATFORM=wayland"
                             break
-                    with open(shortcuts_path, "wb") as f:
-                        binary_dump(vdf_data, f)
+                    write_shortcuts(shortcuts_path, vdf_data)
                     decky.logger.info("_auto_import: VDF patched LaunchOptions for emulator appid=%s", appid)
                 except Exception as e:
                     decky.logger.warning("_auto_import: VDF patch failed: %s", e)
@@ -2532,7 +2552,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 if str(item.get("game_id", "")) == game_id:
                     game_info = item
                     break
-            asyncio.create_task(self._fetch_and_apply_covers_async(
+            self._start_background(self._fetch_and_apply_covers_async(
                 appid, steam_id, game_info, extract_output, task_id
             ))
 
@@ -2628,7 +2648,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             if first_file and os.path.isfile(first_file):
                 task["rom_path"] = first_file
             if task.get("game_id") and not task.get("import_status"):
-                asyncio.create_task(self._auto_import_after_extract(task_id, task))
+                self._start_background(self._auto_import_after_extract(task_id, task))
             return
 
         # 找 7zz 二进制
@@ -2690,9 +2710,22 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                         return lp
 
                     pt = asyncio.create_task(_read_progress(proc))
-                    await proc.wait()
-                    try: await asyncio.wait_for(pt, timeout=5.0)
-                    except: pass
+                    try:
+                        await proc.wait()
+                        try:
+                            await asyncio.wait_for(pt, timeout=5)
+                        except asyncio.TimeoutError:
+                            pass
+                    except asyncio.CancelledError:
+                        if proc.returncode is None:
+                            try:
+                                proc.kill()
+                            except ProcessLookupError:
+                                pass
+                        raise
+                    finally:
+                        if not pt.done():
+                            pt.cancel()
 
                     if proc.returncode == 0:
                         extracted = True
@@ -2721,7 +2754,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         # 触发 Steam 导入（PC 游戏和模拟器都走同一链路）
         _gid = task.get("game_id", "")
         if _gid and not task.get("import_status"):
-            asyncio.create_task(self._auto_import_after_extract(task_id, task))
+            self._start_background(self._auto_import_after_extract(task_id, task))
 
     # ── SGDB 封面匹配 (6-layer fallback) ──
 
@@ -2924,8 +2957,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             # v0.34.9: 安装/重新下载完成 -> 立即从云端恢复存档（不等下次启动游戏）。
             # 本地无档时静默下载；本地已有档且云端新 -> 挂起确认弹窗（复用启动比对逻辑）。
             try:
-                import asyncio as _ai
-                _ai.create_task(self._post_install_cloud_restore(int(appid or 0)))
+                self._start_background(self._post_install_cloud_restore(int(appid or 0)))
                 decky.logger.info("import_applied: post-install cloud restore scheduled (appid=%s)", appid)
             except Exception as e:
                 decky.logger.warning("import_applied: post-install restore schedule failed: %s", e)
@@ -3466,16 +3498,20 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         Steam 应用恒为 false）。复用 list_installed_games 路径，保证
         首次启动的 shortcuts.vdf 迁移/校验/appid 修复都生效。
         """
-        from installed_games import handle_list_installed_games
+        from installed_games import handle_list_installed_games, installed_games_stamp
         try:
-            result = await handle_list_installed_games(self, _load_steam_shortcuts)
-            games = result.get("data", {}).get("games", []) if result.get("status") == "success" else []
-            ids = sorted({
-                int(g.get("steam_appid", 0) or 0)
-                for g in games
-                if int(g.get("steam_appid", 0) or 0)
-            })
-            return _ok({"appids": ids})
+            async with self._installed_appids_lock:
+                stamp = installed_games_stamp()
+                cached = self._installed_appids_cache
+                if cached and cached[0] == stamp and cached[1] > time.monotonic():
+                    return _ok({"appids": list(cached[2])})
+
+                result = await handle_list_installed_games(self, _load_steam_shortcuts)
+                games = result.get("data", {}).get("games", []) if result.get("status") == "success" else []
+                ids = sorted({int(game.get("steam_appid", 0) or 0) for game in games} - {0})
+                if stamp is not None and stamp == installed_games_stamp() and result.get("status") == "success":
+                    self._installed_appids_cache = (stamp, time.monotonic() + 15, tuple(ids))
+                return _ok({"appids": ids})
         except Exception as e:
             decky.logger.error("installed_shortcut_appids failed: %s", e)
             return _err(str(e))
@@ -3698,15 +3734,14 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             except Exception:
                 pass
             try:
-                from vdf import binary_load, binary_dump
+                from vdf import binary_load
                 with open(shortcuts_path, "rb") as f:
-                    vdf_data = binary_load(f)
+                    vdf_data = binary_load(f, raise_on_remaining=True)
                 for _idx, _entry in vdf_data.get("shortcuts", {}).items():
                     if isinstance(_entry, dict) and _shortcut_appid_matches(_entry, appid):
                         _entry["LaunchOptions"] = "QT_QPA_PLATFORM=wayland"
                         break
-                with open(shortcuts_path, "wb") as f:
-                    binary_dump(vdf_data, f)
+                write_shortcuts(shortcuts_path, vdf_data)
             except Exception as e:
                 decky.logger.warning("steam_finish_import: VDF patch failed: %s", e)
 
@@ -3746,9 +3781,9 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             decky.logger.warning("steam_finish_import: LSFG/CRT setup failed: %s", e)
         if launch_opts or rom_path or crt_wrapper_exe:
             try:
-                from vdf import binary_load, binary_dump
+                from vdf import binary_load
                 with open(shortcuts_path, "rb") as f:
-                    vdf_data = binary_load(f)
+                    vdf_data = binary_load(f, raise_on_remaining=True)
                 for _idx, _entry in vdf_data.get("shortcuts", {}).items():
                     if isinstance(_entry, dict) and _shortcut_appid_matches(_entry, appid):
                         if game_title:
@@ -3760,8 +3795,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                         if rom_path:
                             _entry["StartDir"] = str(task.get("start_dir") or os.path.dirname(exe_path))
                         break
-                with open(shortcuts_path, "wb") as f:
-                    binary_dump(vdf_data, f)
+                write_shortcuts(shortcuts_path, vdf_data)
                 decky.logger.info("steam_finish_import: VDF patched name=%s launch=%s crt=%s", game_title, launch_opts[:60], bool(crt_wrapper_exe))
             except Exception as e:
                 decky.logger.warning("steam_finish_import: VDF patch failed: %s", e)
@@ -3773,7 +3807,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             if str(item.get("game_id", "")) == game_id:
                 game_info = item
                 break
-        asyncio.create_task(self._fetch_and_apply_covers_async(appid, steam_id, game_info, extract_output, task_id))
+        self._start_background(self._fetch_and_apply_covers_async(appid, steam_id, game_info, extract_output, task_id))
 
         return _ok({"appid": appid, "task_id": task_id})
 
@@ -3918,97 +3952,63 @@ class Plugin(LibraryFeatures, CatalogFeatures):
     def _settings_path(self):
         return os.path.join(_state_dir(), "settings.json")
 
+    def _read_saved_settings(self, path):
+        try:
+            with open(path, encoding="utf-8") as file:
+                return json.load(file)
+        except FileNotFoundError:
+            return None
+
     async def get_settings(self):
         """读取所有设置项（缺失键用默认值补齐，旧路径自动迁移）。"""
-        import json
         defaults = self._default_settings()
         try:
-            path = self._settings_path()
-            loop = asyncio.get_event_loop()
+            async with self._settings_lock:
+                path = self._settings_path()
+                saved = await asyncio.to_thread(self._read_saved_settings, path)
+                if saved is None:
+                    return _ok(defaults)
 
-            def _read_settings():
-                if os.path.exists(path):
-                    with open(path, "r") as f:
-                        return json.load(f)
-                return None
-
-            saved = await loop.run_in_executor(None, _read_settings)
-            if saved is None:
-                return _ok(defaults)
-
-            # 迁移旧默认路径
-            home = os.path.expanduser("~")
-            old_bad = {os.path.join(home, "Downloads"), os.path.join(home, "Games"), home, "/home/deck"}
-            needs_save = False
-            for key in ("download_path", "install_path"):
-                if saved.get(key) in old_bad:
-                    saved[key] = defaults[key]
-                    needs_save = True
-            # 补齐缺失键
-            for k, v in defaults.items():
-                if k not in saved:
-                    saved[k] = v
-                    needs_save = True
-            if needs_save:
-                json_str = json.dumps(saved, indent=2, ensure_ascii=False)
-                def _write_settings():
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-                    with open(path, "w") as fw:
-                        fw.write(json_str)
-                try:
-                    await loop.run_in_executor(None, _write_settings)
-                except Exception:
-                    pass
-            return _ok(saved)
+                home = os.path.expanduser("~")
+                old_bad = {os.path.join(home, "Downloads"), os.path.join(home, "Games"), home, "/home/deck"}
+                migrated = dict(defaults, **saved)
+                for key in ("download_path", "install_path"):
+                    if saved.get(key) in old_bad:
+                        migrated[key] = defaults[key]
+                if migrated != saved:
+                    try:
+                        _atomic_write_text(path, json.dumps(migrated, indent=2, ensure_ascii=False))
+                    except OSError:
+                        pass
+                return _ok(migrated)
         except Exception as e:
             decky.logger.error("get_settings: %s", e)
         return _ok(defaults)
 
     async def set_settings(self, payload=None, **kwargs):
         """保存设置项（合并写入，确保所有键完整）。"""
-        import json
         try:
-            defaults = self._default_settings()
-            current = dict(defaults)
-            path = self._settings_path()
-            loop = asyncio.get_event_loop()
-
-            def _read_settings():
-                if os.path.exists(path):
-                    with open(path, "r") as f:
-                        return json.load(f)
-                return None
-
-            saved = await loop.run_in_executor(None, _read_settings)
-            if saved:
-                current.update(saved)
-
-            if isinstance(payload, dict):
-                current.update(payload)
-            if kwargs:
+            async with self._settings_lock:
+                path = self._settings_path()
+                current = self._default_settings()
+                current.update(await asyncio.to_thread(self._read_saved_settings, path) or {})
+                if isinstance(payload, dict):
+                    current.update(payload)
                 current.update(kwargs)
-            # 确保设置的目录存在
-            for key in ("download_path", "install_path"):
-                val = current.get(key, "")
-                if val and isinstance(val, str):
-                    val = os.path.abspath(os.path.expanduser(val))
-                    os.makedirs(val, exist_ok=True)
-                    current[key] = val
-
-            json_str = json.dumps(current, indent=2, ensure_ascii=False)
-            def _write_settings():
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                _atomic_write_text(path, json_str)
-
-            await loop.run_in_executor(None, _write_settings)
-            decky.logger.info("set_settings: saved %s (lsfg_enabled=%s)", os.path.basename(path), current.get("lsfg_enabled"))
-            # CRT 运行时 flag 同步（wrapper 每秒轮询此文件，开关即时生效）
-            try:
-                from crt_filter import write_flag as _crt_write_flag
-                _crt_write_flag(_state_dir(), bool(current.get("emulator_crt_enabled", False)))
-            except Exception:
-                pass
-            return _ok(current)
+                for key in ("download_path", "install_path"):
+                    val = current.get(key, "")
+                    if val and isinstance(val, str):
+                        val = os.path.abspath(os.path.expanduser(val))
+                        os.makedirs(val, exist_ok=True)
+                        current[key] = val
+                _atomic_write_text(path, json.dumps(current, indent=2, ensure_ascii=False))
+                decky.logger.info("set_settings: saved %s (lsfg_enabled=%s)", os.path.basename(path), current.get("lsfg_enabled"))
+                try:
+                    from crt_filter import write_flag
+                    write_flag(_state_dir(), bool(current.get("emulator_crt_enabled", False)))
+                except Exception:
+                    pass
+                return _ok(current)
         except Exception as e:
             decky.logger.error("set_settings: %s", e)
             return _err(str(e))
@@ -4175,7 +4175,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             )
             base = self._load_settings_dict().get("install_path") or os.path.expanduser("~/FreedeckGames")
 
-            emu_saves = scanner.scan_all_emulators(install_base=base)
+            emu_saves = await asyncio.to_thread(scanner.scan_all_emulators, install_base=base)
             total_uploaded = 0
             all_results: list[dict] = []
 
@@ -4255,7 +4255,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             )
             base = self._load_settings_dict().get("install_path") or os.path.expanduser("~/FreedeckGames")
 
-            emu_saves = scanner.scan_all_emulators(install_base=base)
+            emu_saves = await asyncio.to_thread(scanner.scan_all_emulators, install_base=base)
             total_downloaded = 0
             all_results: list[dict] = []
 
@@ -4347,7 +4347,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             base = self._load_settings_dict().get("install_path") or os.path.expanduser("~/FreedeckGames")
 
             # 模拟器：platform 匹配
-            emu_saves = scanner.scan_all_emulators(install_base=base)
+            emu_saves = await asyncio.to_thread(scanner.scan_all_emulators, install_base=base)
             for platform, paths in emu_saves.items():
                 if game_id == platform or game_id.startswith(f"emu:{platform}"):
                     local_paths.extend(paths)
@@ -4454,7 +4454,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             # 会污染比对导致永远 conflict）。只扫 compatdata 存档路径 + 安装目录下真实 save 子目录。
             base = self._load_settings_dict().get("install_path") or os.path.expanduser("~/FreedeckGames")
             local_paths: list[str] = []
-            emu_saves = scanner.scan_all_emulators(install_base=base)
+            emu_saves = await asyncio.to_thread(scanner.scan_all_emulators, install_base=base)
             for platform, paths in emu_saves.items():
                 if game_id == platform or game_id.startswith(f"emu:{platform}"):
                     local_paths.extend(paths)
@@ -4517,7 +4517,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
 
             local_paths: list[str] = []
             base = self._load_settings_dict().get("install_path") or os.path.expanduser("~/FreedeckGames")
-            emu_saves = scanner.scan_all_emulators(install_base=base)
+            emu_saves = await asyncio.to_thread(scanner.scan_all_emulators, install_base=base)
             for platform, paths in emu_saves.items():
                 if game_id == platform or game_id.startswith(f"emu:{platform}"):
                     local_paths.extend(paths)

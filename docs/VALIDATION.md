@@ -2,6 +2,8 @@
 
 ## 已完成
 
+- 0.4.7：85 项 Python 后端回归（含新增 `tests/test_backend_refactor.py` 覆盖封面代理 SSRF/404 拦截、百度 OAuth 持久化、云存档原子恢复与越界防护、限时卸载与 mtime 缓存）、18 项前端回归、TypeScript 类型检查、干净单入口构建与公开仓库凭据检查全部通过。Steam Deck OLED（SteamOS 3.9.5 / Decky v3.3.1）实机验证：`aria2c` 空载 CPU 降至 `0.0%`、`/proxy/cover` 拦截 `127.0.0.1:8080`（HTTP 400）与 Libretro 404 HTML（HTTP 502）、通过系统 CA 正常拉取 Steam302 封面（HTTP 200 `image/jpeg`）、后台 10 秒轮询消除。
+
 - 0.4.6：Steam 原生按钮隔离交互回归全部通过（详见 tools/ui-review/result-0.4.6.json），修复前点击未产生请求、修复后一次点击产生一次请求。使用模拟下载 RPC 和直接调用的手柄确认回调，未验证实体手柄或完整游戏下载。真实账号强制校验和一条游戏分享的文件列表解析成功。
 
 - 0.4.5：13 项前端测试、类型检查、生产构建和构建内单入口检查通过。本机通过 Decky `importPlugin` 重载后，插件版本为 0.4.5，页面组件为 HomePanel，卸载回调存在且只有一个插件实例；设置与游戏库 RPC 均成功（22 条游戏记录）。

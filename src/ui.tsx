@@ -65,7 +65,7 @@ export function useCardColumns(cardWidth = 133, gap = 24, maximum = 7) {
 export const UI_CSS = `
 .nfd-ui{--nfd-bg:#101923;--nfd-panel:#192633;--nfd-line:#314353;--nfd-muted:#a7b8c8;color:#edf3f8;font-size:14px;line-height:1.5;font-family:inherit;min-width:0;box-sizing:border-box}
 .nfd-ui *, .nfd-ui *::before,.nfd-ui *::after{box-sizing:border-box}
-.nfd-page{width:100%;height:100vh;padding:48px 28px 28px;display:flex;flex-direction:column;min-height:0;overflow:hidden;background:var(--nfd-bg)}
+.nfd-page{box-sizing:border-box;width:100%;height:100vh;height:100dvh;max-height:100dvh;padding:48px 28px 28px;display:flex;flex-direction:column;min-height:0;overflow:hidden;background:var(--nfd-bg)}
 .nfd-ui h1,.nfd-ui h2,.nfd-ui h3,.nfd-ui p{margin:0}
 .nfd-ui h1{font-size:25px;line-height:1.25;font-weight:700;letter-spacing:.01em}
 .nfd-ui h2{font-size:21px;line-height:1.35;font-weight:650}
@@ -127,4 +127,5 @@ export const UI_CSS = `
 @media(max-width:580px){.nfd-external-overlay{padding:36px 18px}.nfd-external-dialog{grid-template-columns:minmax(0,1fr)}.nfd-external-cover{width:80px;height:80px}}
 @media(max-width:900px){.nfd-page{padding:40px 18px 20px}.nfd-page-header{gap:12px}.nfd-ui h1{font-size:23px}.nfd-emulator-columns{grid-template-columns:minmax(0,1fr)}.nfd-settings-body{grid-template-columns:132px minmax(0,1fr);gap:16px}.nfd-header-actions{gap:6px}.nfd-header-actions>.nfd-button{padding:8px 10px!important}}
 @media(max-width:580px){.nfd-page{padding:36px 12px 16px}.nfd-page-header{align-items:stretch;flex-direction:column;gap:12px}.nfd-heading{flex:auto}.nfd-header-actions{flex-wrap:wrap}.nfd-library-filters{grid-template-columns:minmax(0,1fr)}.nfd-settings-body{display:flex;flex-direction:column;gap:12px}.nfd-settings-nav{flex-direction:row;flex-shrink:0;overflow-x:auto}.nfd-settings-content{flex:1}.nfd-actions{grid-template-columns:minmax(0,1fr)}}
+@media (prefers-reduced-motion: reduce){.nfd-ui .nfd-button,.nfd-ui .nfd-tab-content{transition:none!important;animation:none!important}}
 `;

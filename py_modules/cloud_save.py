@@ -16,11 +16,16 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import tarfile
 import tempfile
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional
+from weakref import WeakValueDictionary
+
+from library_state import atomic_json
 
 import aiohttp
 import ssl
@@ -248,11 +253,11 @@ class SaveScanner:
         if not manifest:
             return []
 
-        entry = _find_game_in_manifest(game_title, steam_appid, install_dir, manifest)
-        if not entry:
-            return []
+        def scan():
+            entry = _find_game_in_manifest(game_title, steam_appid, install_dir, manifest)
+            return _resolve_save_paths(entry, steam_appid, install_dir) if entry else []
 
-        return _resolve_save_paths(entry, steam_appid, install_dir)
+        return await asyncio.to_thread(scan)
 
     # ── 全量扫描 ──────────────────────────
 
@@ -309,15 +314,15 @@ class LocalIndex:
         if os.path.exists(self._path):
             try:
                 with open(self._path, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    data = json.load(f)
+                    return data if isinstance(data, dict) else {}
             except Exception:
                 pass
         return {}
 
     def _save(self):
         try:
-            with open(self._path, "w", encoding="utf-8") as f:
-                json.dump(self._data, f, ensure_ascii=False, indent=2)
+            atomic_json(Path(self._path), self._data)
         except Exception:
             pass
 
@@ -326,8 +331,9 @@ class LocalIndex:
         game = self._data.get(game_id, {})
         return game.get("files", {}).get(rel_path)
 
-    def update(self, game_id: str, files_md5: dict[str, str]):
+    def update(self, game_id: str, files_md5: dict[str, str], *, clear_pending: bool = True):
         """更新索引中的文件 MD5 和同步时间。"""
+        self._data = self._load()
         if game_id not in self._data:
             self._data[game_id] = {"files": {}, "last_sync_at": ""}
 
@@ -341,12 +347,13 @@ class LocalIndex:
                 "mtime": now,
             }
 
-        # 清除 pending_upload
-        self._data[game_id].pop("pending_upload", None)
+        if clear_pending:
+            self._data[game_id].pop("pending_upload", None)
         self._save()
 
     def touch(self, game_id: str, files: list[str]):
         """标记文件已检查但无变更（仅更新时间）。"""
+        self._data = self._load()
         if game_id not in self._data:
             self._data[game_id] = {"files": {}, "last_sync_at": ""}
         self._data[game_id]["last_sync_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -354,6 +361,7 @@ class LocalIndex:
 
     def mark_pending(self, game_id: str):
         """标记游戏有待上传的存档。"""
+        self._data = self._load()
         if game_id not in self._data:
             self._data[game_id] = {"files": {}, "last_sync_at": ""}
         self._data[game_id]["pending_upload"] = True
@@ -361,6 +369,7 @@ class LocalIndex:
 
     def clear_pending(self, game_id: str):
         """清除待上传标记。"""
+        self._data = self._load()
         if game_id in self._data:
             self._data[game_id].pop("pending_upload", None)
             self._save()
@@ -379,6 +388,7 @@ class LocalIndex:
                      cloud_files: list | None = None,
                      local_files: list | None = None):
         """标记待确认的同步任务（覆盖前弹窗）。"""
+        self._data = self._load()
         if game_id not in self._data:
             self._data[game_id] = {"files": {}, "last_sync_at": ""}
         self._data[game_id]["pending_confirm"] = {
@@ -401,6 +411,7 @@ class LocalIndex:
         return out
 
     def clear_confirm(self, game_id: str):
+        self._data = self._load()
         if game_id in self._data:
             self._data[game_id].pop("pending_confirm", None)
             self._save()
@@ -421,7 +432,7 @@ def _md5_file(path: str) -> str:
 
 
 # 运行时文件（不参与"本地新/云端新"方向判定，避免 logs/cache 干扰存档方向）
-_RUNTIME_PATTERNS = ("/logs/", "/shader_cache/", "/steam_settings/", "playtime.txt", "configs.user.ini", ".log", "/debug/", "/crashes/", "autoexec.lcs")
+_RUNTIME_PATTERNS = ("/logs/", "/shader_cache/", "/steam_settings/", "playtime.txt", "configs.user.ini", ".log", "/debug/", "/crashes/", "autoexec.lcs", ".deckharbor.tmp")
 
 
 def _is_save_file(rel: str) -> bool:
@@ -436,6 +447,81 @@ def _md5_of(v) -> str:
     if isinstance(v, dict):
         return str(v.get("md5", ""))
     return ""
+
+
+_SAVE_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+_MANIFEST_VERSION = re.compile(r"manifest-[0-9]{20}-[a-f0-9]{12}\.json")
+
+
+def _checked_save_relative(relative: str) -> str:
+    if not relative or os.path.isabs(relative) or "\\" in relative or ".." in relative.split("/") or "\x00" in relative:
+        raise ValueError(f"Invalid save path: {relative!r}")
+    return relative
+
+
+def _contained_save_path(root: str, relative: str) -> str:
+    relative = _checked_save_relative(relative)
+    root = os.path.realpath(root)
+    target = os.path.realpath(os.path.join(root, relative))
+    if target == root or os.path.commonpath((root, target)) != root:
+        raise ValueError(f"Save path escapes its root: {relative!r}")
+    return target
+
+
+def _game_save_target(local_paths: list[str], relative: str) -> tuple[str, str]:
+    first, _, remainder = _checked_save_relative(relative).partition("/")
+    for root in local_paths[1:]:
+        name = os.path.basename(root.rstrip("/"))
+        if first == "Roaming" and name.lower() == "appdata":
+            return root, relative
+        if first == name:
+            return root, remainder
+    return local_paths[0], relative
+
+
+def _scan_save_files(local_paths: list[str], *, saves_only: bool = False) -> dict[str, tuple[str, str]]:
+    files = {}
+    for root in local_paths:
+        if not os.path.isdir(root):
+            continue
+        for directory, _, names in os.walk(root):
+            for name in names:
+                path = os.path.join(directory, name)
+                relative = os.path.relpath(path, root)
+                if name.endswith(".deckharbor.tmp") or relative in files or (saves_only and not _is_save_file(relative)):
+                    continue
+                try:
+                    path = _contained_save_path(root, relative)
+                    if os.path.isfile(path):
+                        files[relative] = (path, _md5_file(path))
+                except (OSError, ValueError):
+                    continue
+    return files
+
+
+def _restore_archive(path: str, root: str) -> None:
+    with tarfile.open(path, "r:gz") as archive:
+        members = archive.getmembers()
+        for member in members:
+            _contained_save_path(root, member.name)
+            if not member.isdir() and not member.isfile():
+                raise ValueError(f"Unsupported save archive entry: {member.name!r}")
+        for member in members:
+            target = _contained_save_path(root, member.name)
+            if member.isdir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            temporary = target + ".deckharbor.tmp"
+            output = open(temporary, "xb")
+            try:
+                with output, archive.extractfile(member) as source:
+                    shutil.copyfileobj(source, output)
+                if _contained_save_path(root, member.name) != target:
+                    raise ValueError(f"Save path changed during restore: {member.name!r}")
+                os.replace(temporary, target)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
 
 
 # ═══════════════════════════════════════════════
@@ -512,13 +598,15 @@ class CloudSyncEngine:
 
             # 打包为 tar.gz
             archive_name = f"{label}_{timestamp}_{uuid.uuid4().hex[:6]}.tar.gz"
-            tmp_path = os.path.join(tempfile.gettempdir(), archive_name)
-            try:
-                with tarfile.open(tmp_path, "w:gz") as tar:
-                    arcname = os.path.basename(local_path.rstrip("/"))
-                    tar.add(local_path, arcname=arcname)
+            with tempfile.TemporaryDirectory() as directory:
+                tmp_path = os.path.join(directory, "backup.tar.gz")
 
-                archive_size = os.path.getsize(tmp_path)
+                def pack():
+                    with tarfile.open(tmp_path, "w:gz") as tar:
+                        tar.add(local_path, arcname=os.path.basename(local_path.rstrip("/")))
+                    return os.path.getsize(tmp_path)
+
+                archive_size = await asyncio.to_thread(pack)
                 self._info(
                     "cloud_save upload: %s -> %s (%d bytes)",
                     local_path, archive_name, archive_size,
@@ -535,11 +623,6 @@ class CloudSyncEngine:
                     "remote_file_id": uploaded.get("file_id", ""),
                     "size": archive_size,
                 })
-            finally:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
 
         # 写历史
         for r in results:
@@ -595,31 +678,23 @@ class CloudSyncEngine:
         results: list[dict] = []
         # 取最新一个存档文件
         latest = archives[0]
-        tmp_path = os.path.join(tempfile.gettempdir(), latest["name"])
-
-        try:
-            # 下载
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_path = os.path.join(directory, "restore.tar.gz")
             self._info("cloud_save download: fetching %s", latest["name"])
             dl_url = await self._tianyi_get_download_url(cred, latest["file_id"], parent_id)
             await _download_file(dl_url, tmp_path)
-
-            # 解包到目标目录
+            expected = latest.get("md5", "").lower()
+            if expected and await asyncio.to_thread(_md5_file, tmp_path) != expected:
+                raise ValueError("云存档校验失败")
+            size = os.path.getsize(tmp_path)
             for local_path in local_paths:
-                if not os.path.exists(local_path):
-                    os.makedirs(local_path, exist_ok=True)
-                with tarfile.open(tmp_path, "r:gz") as tar:
-                    tar.extractall(local_path)
+                await asyncio.to_thread(_restore_archive, tmp_path, local_path)
                 self._info("cloud_save download: extracted to %s", local_path)
                 results.append({
                     "file_name": latest["name"],
                     "extracted_to": local_path,
-                    "size": os.path.getsize(tmp_path),
+                    "size": size,
                 })
-        finally:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
 
         # 写历史
         for r in results:
@@ -688,108 +763,63 @@ class CloudSyncEngine:
         return game_dir_id
 
     async def upload_game(self, game_id: str, local_paths: list[str]) -> dict:
-        """上传单个游戏的存档（不压缩，直存文件，更新 manifest）。
+        async with _SAVE_LOCKS.setdefault(game_id, asyncio.Lock()):
+            return await self._upload_game(game_id, local_paths)
 
-        流程:
-          1. 确保云端目录存在
-          2. 读取/下载云端 manifest.json
-          3. 对比本地文件 MD5 vs 云端 manifest → 筛出变更文件
-          4. 逐个上传变更文件
-          5. 更新云端 manifest.json
-          6. 更新本地索引
-        """
+    async def _upload_game(self, game_id: str, local_paths: list[str]) -> dict:
         if not local_paths:
             return {"status": "no_paths", "count": 0, "message": "无存档路径"}
 
         cred = await self._get_credential()
         game_dir_id = await self._ensure_game_dir(game_id)
-
-        # 加载本地索引
         index = LocalIndex()
-
-        # 扫描本地文件并计算 MD5
-        local_files: dict[str, str] = {}  # relpath → md5
-        for local_path in local_paths:
-            if not os.path.isdir(local_path):
-                continue
-            for root, _dirs, files in os.walk(local_path):
-                for fname in files:
-                    fpath = os.path.join(root, fname)
-                    rel = os.path.relpath(fpath, local_path)
-                    try:
-                        local_files[rel] = _md5_file(fpath)
-                    except Exception:
-                        continue
-
+        local_files = await asyncio.to_thread(_scan_save_files, local_paths)
         if not local_files:
             return {"status": "no_files", "count": 0, "message": "存档目录为空"}
 
-        # 下载云端 manifest（如果存在）
-        cloud_manifest: dict[str, str] = {}
-        try:
-            cloud_manifest = await self._download_manifest_json(cred, game_dir_id)
-        except Exception:
-            pass  # 首次上传，无 manifest
-
-        # 对比
-        changed: list[str] = []   # 本地变更的文件（需上传）
-        for rel, md5 in local_files.items():
-            cloud_md5 = cloud_manifest.get(rel, "")
-            idx_entry = index.get_file(game_id, rel)
-            if md5 != cloud_md5:
-                changed.append(rel)
-
-        if not changed:
-            # 无变更：若本地索引缺少该游戏基准（index 丢失/损坏/首次 no_change），
-            # 必须补全 files 基准，否则 detect_update 三方对比全走 conflict（本地有文件无基准→冲突保护）
-            existing = index._data.get(game_id, {}).get("files")
-            if existing:
-                index.touch(game_id, list(local_files.keys()))
-            else:
-                index.update(game_id, local_files)
+        cloud_manifest = await self._download_manifest_json(cred, game_dir_id)
+        synced = {
+            rel: md5 for rel, (_, md5) in local_files.items()
+            if md5 == _md5_of(cloud_manifest.get(rel))
+        }
+        if len(synced) == len(local_files):
+            index.update(game_id, synced)
             return {"status": "no_change", "count": 0, "message": "存档无变更"}
 
-        # 上传变更文件
         uploaded = 0
         uploaded_bytes = 0
-        for rel in changed:
-            # 找到对应的本地完整路径
-            fpath = ""
-            for local_path in local_paths:
-                candidate = os.path.join(local_path, rel)
-                if os.path.isfile(candidate):
-                    fpath = candidate
-                    break
-            if not fpath:
+        new_manifest = dict(cloud_manifest)
+        for rel, (path, md5) in local_files.items():
+            if rel in synced:
                 continue
-
-            # 用相对路径作为云端文件名（/ 替换为 _）
-            safe_name = rel.replace("/", "_").replace("\\", "_")
+            # Each published manifest points to immutable uploads, so failed updates
+            # leave the previous snapshot and its files accessible.
+            remote_name = f"deckharbor-save-{uuid.uuid4().hex}"
             try:
-                await self._tianyi_upload_file(cred, fpath, safe_name, game_dir_id)
+                result = await self._tianyi_upload_file(cred, path, remote_name, game_dir_id)
+                remote_md5 = result.get("md5", md5)
+                if remote_md5.lower() != md5:
+                    raise ValueError("存档在上传期间发生变化")
+                entry = {"md5": md5, "remote_name": result.get("file_name") or remote_name}
+                if result.get("file_id"):
+                    entry["file_id"] = result["file_id"]
+                new_manifest[rel] = entry
+                synced[rel] = md5
                 uploaded += 1
                 try:
-                    uploaded_bytes += os.path.getsize(fpath)
+                    uploaded_bytes += os.path.getsize(path)
                 except OSError:
                     pass
                 self._info("cloud_save upload_game: %s/%s", game_id, rel)
             except Exception as e:
                 self._info("cloud_save upload_game failed: %s/%s: %s", game_id, rel, e)
 
-        # 更新本地索引
-        index.update(game_id, local_files)
+        if uploaded:
+            await self._upload_manifest_json(cred, game_dir_id, new_manifest, game_id)
+        if synced:
+            index.update(game_id, synced, clear_pending=len(synced) == len(local_files))
 
-        # 更新云端 manifest（合并策略：保留云端已有条目，本地覆盖/新增。
-        # 否则重装/首次启动本地暂缺文件时，重建 manifest 会丢失云端老条目，
-        # 导致 detect_update/download 找不到老档（2026-08-17 01:0x 事故根因））
-        new_manifest = dict(cloud_manifest)
-        new_manifest.update(local_files)
-        await self._upload_manifest_json(cred, game_dir_id, new_manifest, game_id)
-
-        # 清除 pending 标记
-        index.clear_pending(game_id)
-
-        if uploaded > 0:
+        if uploaded:
             _append_history({
                 "id": uuid.uuid4().hex[:12],
                 "file_name": f"{game_id}（{uploaded} 个文件）",
@@ -797,7 +827,6 @@ class CloudSyncEngine:
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "size": uploaded_bytes,
             })
-
         return {"status": "ok", "count": uploaded, "message": f"已上传 {uploaded} 个文件"}
 
     async def detect_update(self, game_id: str, local_paths: list[str]) -> dict:
@@ -818,20 +847,8 @@ class CloudSyncEngine:
 
         index = LocalIndex()
 
-        local_files: dict[str, str] = {}
-        for local_path in local_paths:
-            if not os.path.isdir(local_path):
-                continue
-            for root, _dirs, files in os.walk(local_path):
-                for fname in files:
-                    fpath = os.path.join(root, fname)
-                    rel = os.path.relpath(fpath, local_path)
-                    if not _is_save_file(rel):
-                        continue  # 运行时文件不参与方向判定
-                    try:
-                        local_files[rel] = _md5_file(fpath)
-                    except Exception:
-                        continue
+        scanned = await asyncio.to_thread(_scan_save_files, local_paths, saves_only=True)
+        local_files = {rel: md5 for rel, (_, md5) in scanned.items()}
 
         cloud_newer: list[str] = []
         conflict_files: list[dict] = []
@@ -893,6 +910,10 @@ class CloudSyncEngine:
         return {"status": "no_change", "count": 0, "message": "存档无变更"}
 
     async def download_game(self, game_id: str, local_paths: list[str], force: bool = False) -> dict:
+        async with _SAVE_LOCKS.setdefault(game_id, asyncio.Lock()):
+            return await self._download_game(game_id, local_paths, force)
+
+    async def _download_game(self, game_id: str, local_paths: list[str], force: bool) -> dict:
         """从云端下载单游戏的存档（不压缩，直取文件）。
 
         流程:
@@ -920,31 +941,39 @@ class CloudSyncEngine:
         # 加载本地索引
         index = LocalIndex()
 
-        # 计算本地文件 MD5（用于冲突检测，运行时文件不参与方向判定）
-        local_files: dict[str, str] = {}
-        for local_path in local_paths:
-            if not os.path.isdir(local_path):
-                continue
-            for root, _dirs, files in os.walk(local_path):
-                for fname in files:
-                    fpath = os.path.join(root, fname)
-                    rel = os.path.relpath(fpath, local_path)
-                    if not _is_save_file(rel):
-                        continue
-                    try:
-                        local_files[rel] = _md5_file(fpath)
-                    except Exception:
-                        continue
+        def scan_targets():
+            targets = {}
+            hashes = {}
+            for rel in cloud_manifest:
+                if not _is_save_file(rel):
+                    continue
+                try:
+                    root, relative = _game_save_target(local_paths, rel)
+                    target = _contained_save_path(root, relative)
+                    targets[rel] = (root, relative, target)
+                    if os.path.isfile(target):
+                        hashes[rel] = _md5_file(target)
+                except (OSError, ValueError) as error:
+                    self._info("cloud_save rejected target %s/%r: %s", game_id, rel, error)
+            return targets, hashes
+
+        targets, local_files = await asyncio.to_thread(scan_targets)
 
         # 对比
         cloud_newer: list[str] = []    # 云端有更新
         conflict_files: list[dict] = []  # 双方都变更
         local_newer: list[str] = []    # 仅本地有（未同步）
 
-        for rel, raw_cloud_md5 in cloud_manifest.items():
-            if not _is_save_file(rel):
+        synced = {}
+        for rel in targets:
+            cloud_md5 = _md5_of(cloud_manifest[rel])
+            if not re.fullmatch(r"[a-fA-F0-9]{32}", cloud_md5):
+                self._info("cloud_save missing or invalid MD5: %s/%r", game_id, rel)
                 continue
-            cloud_md5 = _md5_of(raw_cloud_md5)
+            cloud_md5 = cloud_md5.lower()
+            if local_files.get(rel) == cloud_md5:
+                synced[rel] = cloud_md5
+                continue
             idx_entry = index.get_file(game_id, rel)
             local_md5 = local_files.get(rel, "")
 
@@ -976,6 +1005,8 @@ class CloudSyncEngine:
                 })
 
         if not cloud_newer and not conflict_files:
+            if synced:
+                index.update(game_id, synced, clear_pending=False)
             # 云端无新增/变更
             if local_newer:
                 index.mark_pending(game_id)
@@ -998,64 +1029,36 @@ class CloudSyncEngine:
                 if cf["name"] not in cloud_newer:
                     cloud_newer.append(cf["name"])
 
-        # 下载云端更新的文件
-        # 1. 列出云端所有文件
-        all_cloud_files = await self._tianyi_list_dir(cred, game_dir_id)
-        cloud_file_map: dict[str, str] = {}
-        for f in all_cloud_files:
-            if not f.get("is_dir"):
-                cloud_file_map[f["name"]] = f["file_id"]
-
+        cloud_file_map = None
         downloaded = 0
         downloaded_bytes = 0
         for rel in cloud_newer:
-            safe_name = rel.replace("/", "_").replace("\\", "_")
-            file_id = cloud_file_map.get(safe_name, "")
+            entry = cloud_manifest[rel]
+            file_id = entry.get("file_id") if isinstance(entry, dict) else None
+            if not file_id:
+                if cloud_file_map is None:
+                    all_cloud_files = await self._tianyi_list_dir(cred, game_dir_id)
+                    cloud_file_map = {f["name"]: f["file_id"] for f in all_cloud_files if not f.get("is_dir")}
+                legacy_name = rel.replace("/", "_").replace("\\", "_")
+                remote_name = entry.get("remote_name", legacy_name) if isinstance(entry, dict) else legacy_name
+                file_id = cloud_file_map.get(remote_name)
             if not file_id:
                 continue
 
-                        # 确定本地写入路径（语义匹配 rel 前缀 → Wine 路径，不依赖目录已存在。
-            # v0.34.9: 重新下载后 compatdata 未创建时 isdir 探测失败 → 存档落错 install_dir，
-            # 改为按 rel 前缀映射：Roaming→AppData/Roaming, Documents→Documents, Saved Games→Saved Games）
-            first_seg = rel.split("/", 1)[0]
-            rest_rel = rel.split("/", 1)[1] if "/" in rel else ""
-            target_path = os.path.join(local_paths[0], rel)
-            for lp in local_paths[1:]:
-                seg = os.path.basename(lp.rstrip("/"))
-                if first_seg == "Roaming" and seg.lower() == "appdata":
-                    target_path = os.path.join(lp, "Roaming", rest_rel)
-                    break
-                if first_seg == seg:
-                    target_path = os.path.join(lp, rest_rel) if rest_rel else lp
-                    break
-            if not target_path:
-                continue
-
+            root, relative, target = targets[rel]
+            expected = _md5_of(entry).lower()
             try:
-                os.makedirs(os.path.dirname(target_path), exist_ok=True)
                 dl_url = await self._tianyi_get_download_url(cred, file_id, game_dir_id)
-                await _download_file(dl_url, target_path)
-                # 下载后 MD5 校验（防坏档/不完整静默覆盖本地）
-                expect_md5 = cloud_manifest.get(rel, "")
-                if expect_md5 and _md5_file(target_path) != expect_md5:
-                    try:
-                        os.remove(target_path)
-                    except OSError:
-                        pass
-                    self._info("cloud_save download_game MD5 mismatch: %s/%s", game_id, rel)
-                    continue
+                size = await _restore_save_file(dl_url, root, relative, target, expected)
+                synced[rel] = expected
                 downloaded += 1
-                try:
-                    downloaded_bytes += os.path.getsize(target_path)
-                except OSError:
-                    pass
+                downloaded_bytes += size
                 self._info("cloud_save download_game: %s/%s", game_id, rel)
             except Exception as e:
                 self._info("cloud_save download_game failed: %s/%s: %s", game_id, rel, e)
 
-        # 更新本地索引
-        resolved_files = {rel: cloud_manifest.get(rel, "") for rel in cloud_manifest}
-        index.update(game_id, resolved_files)
+        if synced:
+            index.update(game_id, synced, clear_pending=not local_newer and downloaded == len(cloud_newer))
 
         if downloaded > 0:
             _append_history({
@@ -1088,50 +1091,43 @@ class CloudSyncEngine:
         else:
             return {"status": "error", "message": f"未知选项: {choice}"}
 
-    async def _download_manifest_json(self, credential, dir_id: str) -> dict[str, str]:
-        """下载云端 manifest.json 并解析。"""
+    async def _download_manifest_json(self, credential, dir_id: str) -> dict[str, str | dict]:
         files = await self._tianyi_list_dir(credential, dir_id)
-        manifest_file = next(
-            (f for f in files if f.get("name") == "manifest.json"), None
-        )
-        if not manifest_file:
+        manifests = [
+            file for file in files if not file.get("is_dir")
+            and (file.get("name") == "manifest.json" or _MANIFEST_VERSION.fullmatch(file.get("name", "")))
+        ]
+        if not manifests:
             return {}
+        latest = max(manifests, key=lambda file: (
+            file["name"] != "manifest.json", file.get("created_at", ""), file["name"],
+        ))
+        dl_url = await self._tianyi_get_download_url(credential, latest["file_id"], dir_id)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "manifest.json")
+            await _download_file(dl_url, path)
 
-        dl_url = await self._tianyi_get_download_url(
-            credential, manifest_file["file_id"], dir_id
-        )
-        import tempfile
-        tmp = tempfile.mktemp(suffix=".json")
-        try:
-            await _download_file(dl_url, tmp)
-            with open(tmp, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return data.get("files", {}) if isinstance(data, dict) else {}
-        finally:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+            def read():
+                with open(path, encoding="utf-8") as file:
+                    data = json.load(file)
+                if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+                    raise ValueError("云存档索引格式无效")
+                return data["files"]
+
+            return await asyncio.to_thread(read)
 
     async def _upload_manifest_json(self, credential, dir_id: str,
-                                    files_md5: dict[str, str], game_id: str):
-        """上传/更新云端 manifest.json。"""
+                                    files_md5: dict[str, str | dict], game_id: str):
         manifest = {
             "game_id": game_id,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "files": files_md5,
         }
-        import tempfile
-        tmp = tempfile.mktemp(suffix=".json")
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(manifest, f, ensure_ascii=False)
-            await self._tianyi_upload_file(credential, tmp, "manifest.json", dir_id)
-        finally:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        name = f"manifest-{time.time_ns():020d}-{uuid.uuid4().hex[:12]}.json"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.json"
+            await asyncio.to_thread(atomic_json, path, manifest)
+            await self._tianyi_upload_file(credential, str(path), name, dir_id)
 
     # ── 天翼云盘底层 HTTP ───────────────
 
@@ -1153,39 +1149,46 @@ class CloudSyncEngine:
         """调用天翼云盘列出目录（XML 响应）。"""
         import aiohttp as _aiohttp
 
+        results = []
+        seen = set()
+        page_size = 200
+        page = 1
+        headers = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+            "Cookie": credential.cookie,
+        }
+        url = "https://cloud.189.cn/api/open/file/listFiles.action"
         async with _aiohttp.ClientSession(connector=_aiohttp.TCPConnector(ssl=_ssl_context())) as session:
-            ts = int(time.time() * 1000)
-            url = (
-                f"https://cloud.189.cn/api/open/file/listFiles.action"
-                f"?folderId={parent_id}&fileType=0&pageNum=1&pageSize=200"
-                f"&noCache={ts}"
-            )
-            headers = {
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
-                "Cookie": credential.cookie,
-            }
-            async with session.get(url, headers=headers) as resp:
-                text = await resp.text()
-
-            results: list[dict] = []
-            # 解析 XML 目录列表（不用 xml.etree，兼容 Decky 精简 Python 环境）
-            for block in _xml_findall(text, "folder"):
-                results.append({
-                    "name": _xml_child_text(block, "name") or _xml_child_text(block, "fileName"),
-                    "file_id": _xml_child_text(block, "id"),
-                    "size_bytes": int(_xml_child_text(block, "size") or "0"),
-                    "is_dir": True,
-                    "created_at": _xml_child_text(block, "createDate"),
-                })
-            for block in _xml_findall(text, "file"):
-                results.append({
-                    "name": _xml_child_text(block, "name") or _xml_child_text(block, "fileName"),
-                    "file_id": _xml_child_text(block, "id"),
-                    "size_bytes": int(_xml_child_text(block, "size") or "0"),
-                    "is_dir": False,
-                    "created_at": _xml_child_text(block, "createDate"),
-                })
-            return results
+            while True:
+                params = {
+                    "folderId": parent_id, "fileType": 0, "pageNum": page,
+                    "pageSize": page_size, "noCache": int(time.time() * 1000),
+                }
+                async with session.get(url, headers=headers, params=params) as resp:
+                    resp.raise_for_status()
+                    body = await resp.text()
+                count = 0
+                added = 0
+                for tag in ("folder", "file"):
+                    for block in _xml_findall(body, tag):
+                        count += 1
+                        file_id = _xml_child_text(block, "id")
+                        key = (tag, file_id)
+                        if not file_id or key in seen:
+                            continue
+                        seen.add(key)
+                        added += 1
+                        results.append({
+                            "name": _xml_child_text(block, "name") or _xml_child_text(block, "fileName"),
+                            "file_id": file_id,
+                            "size_bytes": int(_xml_child_text(block, "size") or "0"),
+                            "is_dir": tag == "folder",
+                            "created_at": _xml_child_text(block, "createDate"),
+                            "md5": _xml_child_text(block, "md5") or _xml_child_text(block, "MD5"),
+                        })
+                if count < page_size or not added:
+                    return results
+                page += 1
 
     async def _tianyi_create_dir(self, credential, name: str, parent_id: str) -> dict:
         """调用天翼云盘创建目录（去掉 /open/ 前缀，XML 响应）。"""
@@ -1252,15 +1255,6 @@ class CloudSyncEngine:
         import aiohttp as _aiohttp
         from aiohttp import FormData
 
-        # 上传前先删云端同名文件（天翼云同名上传会自动加时间戳重命名 → manifest/存档累积）
-        try:
-            existing = await self._tianyi_list_dir(credential, parent_id)
-            same = [f for f in existing if not f.get("is_dir") and f.get("name") == remote_name]
-            if same:
-                await self._tianyi_delete_file(credential, [f["file_id"] for f in same])
-        except Exception as e:
-            self._info("cloud_save pre-delete failed: %s", e)
-
         # 获取 sessionKey
         session_key = await self._get_session_key(credential)
 
@@ -1283,12 +1277,14 @@ class CloudSyncEngine:
                     headers=headers,
                     data=form,
                 ) as resp:
+                    resp.raise_for_status()
                     data = await resp.json()
 
             if data.get("MD5"):
                 return {
                     "file_id": str(data.get("id", "")),
                     "file_name": data.get("name", remote_name),
+                    "md5": str(data["MD5"]),
                 }
 
             raise RuntimeError(f"上传失败: {data}")
@@ -1547,16 +1543,35 @@ def get_history() -> list[dict]:
 # HTTP 下载工具
 # ═══════════════════════════════════════════════
 
-async def _download_file(url: str, dest_path: str, *, timeout: float = 300.0):
-    """下载文件到本地路径。
+async def _restore_save_file(url: str, root: str, relative: str, target: str, expected: str) -> int:
+    if _contained_save_path(root, relative) != target:
+        raise ValueError("Save path changed before restore")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    temporary = target + ".deckharbor.tmp"
+    # Reserve the sibling without following links or truncating a different restore.
+    os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    try:
+        await _download_file(url, temporary)
+        if await asyncio.to_thread(_md5_file, temporary) != expected:
+            raise ValueError("MD5 mismatch")
+        size = os.path.getsize(temporary)
+        if _contained_save_path(root, relative) != target:
+            raise ValueError("Save path changed during restore")
+        os.replace(temporary, target)
+        return size
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
-    修复：connector 已用 _ssl_context()（跳过证书校验，兼容 Decky 精简证书链），
-    但 session.get(url, ssl=ssl_ctx) 显式传默认严格校验 context 会覆盖 connector 的
-    context → SSLCertVerificationError → manifest 读取失败。移除显式 ssl 参数。
-    """
+
+async def _download_file(url: str, dest_path: str, *, timeout: float = 300.0):
+    """Stream successful HTTP responses to a local staging file."""
     timeout_obj = aiohttp.ClientTimeout(total=timeout)
-    async with aiohttp.ClientSession(timeout=timeout_obj, connector=aiohttp.TCPConnector(ssl=_ssl_context())) as session:
+    connector = aiohttp.TCPConnector(ssl=_ssl_context())
+    async with aiohttp.ClientSession(timeout=timeout_obj, connector=connector) as session:
         async with session.get(url) as resp:
-            with open(dest_path, "wb") as f:
+            if resp.status != 200:
+                raise ValueError(f"云存档下载失败 HTTP {resp.status}")
+            fd = os.open(dest_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as file:
                 async for chunk in resp.content.iter_chunked(65536):
-                    f.write(chunk)
+                    file.write(chunk)

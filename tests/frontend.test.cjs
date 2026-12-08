@@ -191,3 +191,195 @@ test('external catalog actions accept HTTPS source pages and never executable UR
   for (const invalid of ['javascript:alert(1)', 'file:///etc/passwd', 'https://user:pass@example.com/', 'not a URL', 'http://example.com/']) assert.equal(url(invalid), '');
   assert.equal(exports.externalGameUrl({ action_url: 'https://flathub.org/' }), '');
 });
+
+test('polling stops after repeated failures instead of retrying forever', async () => {
+  const h = harness();
+  const poller = h.load('downloadPoller').getDownloadPoller();
+  h.api.downloadPoll = async () => { throw new Error('offline'); };
+  poller.addTask('t');
+  const tick = [...h.intervals.values()][0];
+  for (let i = 0; i < 8; i++) await tick();
+  assert.equal(h.intervals.size, 0);
+  assert.equal(h.calls.filter(c => c[0] === 'toast').length, 1);
+});
+
+test('queued unchanged download backs off polling cadence instead of failing early', async () => {
+  const h = harness();
+  const poller = h.load('downloadPoller').getDownloadPoller();
+  const store = h.load('downloadStore');
+  let polls = 0;
+  h.api.downloadPoll = async () => {
+    polls += 1;
+    if (polls >= 15) {
+      return { status: 'success', data: { task_id: 't', status: 'complete', extract_status: 'complete', import_status: 'complete', game_id: 'g' } };
+    }
+    return { status: 'success', data: { task_id: 't', status: 'downloading', completed: 0, progress: 0, speed: 0, game_id: 'g' } };
+  };
+  poller.addTask('t');
+  const tick = [...h.intervals.values()][0];
+  for (let i = 0; i < 35 && h.intervals.size; i++) await tick();
+  assert.equal(h.intervals.size, 0);
+  assert.equal(polls, 15);
+  assert.equal(store.getDownloadQueue()[0].status, 'complete');
+});
+
+test('stopIfIdle clears idle polling and keeps an active download', () => {
+  const h = harness();
+  const poller = h.load('downloadPoller').getDownloadPoller();
+  const store = h.load('downloadStore');
+  store.upsertDownload({ task_id: 'done', status: 'complete', game_id: 'g', extract_status: 'complete', import_status: 'complete' });
+  store.upsertDownload({ task_id: 'live', status: 'downloading' });
+  poller.addTask('done');
+  poller.addTask('live');
+  assert.equal(h.intervals.size, 2);
+  poller.stopIfIdle();
+  assert.equal(h.intervals.size, 1);
+});
+
+function libraryHarness() {
+  const counts = { after: 0, replace: 0, installed: 0, settings: 0 };
+  const intervals = new Map();
+  const timeouts = new Map();
+  let nextId = 0;
+  const removed = [];
+  const patches = [];
+  function target() {
+    const listeners = new Map();
+    return {
+      listeners,
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener(type, fn) {
+        listeners.set(type, (listeners.get(type) || []).filter(entry => entry !== fn));
+      },
+      dispatchEvent(event) {
+        for (const fn of [...(listeners.get(event.type) || [])]) fn(event);
+      },
+    };
+  }
+  const window = target();
+  const document = target();
+  document.hidden = false;
+  document.visibilityState = 'visible';
+  window.SP_REACT = {
+    __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED: {
+      ReactCurrentDispatcher: { current: { useMemo: fn => fn(), useEffect() {} } },
+    },
+  };
+  const react = { createElement: () => ({ type: 'node' }) };
+  react.default = react;
+  const api = {
+    getSettings: async () => { counts.settings++; return { status: 'success', data: { show_freedeck_library_entry: true } }; },
+    installedShortcutAppIds: async () => { counts.installed++; return { status: 'success', data: { appids: [1] } }; },
+    logFrontendDiag: async () => ({ status: 'success' }),
+  };
+  const ui = {
+    afterPatch(object, property, handler) {
+      counts.after++;
+      const original = object[property];
+      const wrapped = function (...args) {
+        const ret = typeof original === 'function' ? original.apply(this, args) : original;
+        return handler.call(this, args, ret);
+      };
+      wrapped.unpatch = () => { object[property] = original; };
+      object[property] = wrapped;
+      return { unpatch() { object[property] = original; this.hasUnpatched = true; }, hasUnpatched: false, object, property };
+    },
+    replacePatch(object, property, handler) {
+      counts.replace++;
+      const original = object[property];
+      object[property] = function (...args) { return handler.call(this, args); };
+      return { unpatch() { object[property] = original; this.hasUnpatched = true; }, hasUnpatched: false, object, property };
+    },
+    wrapReactType() {},
+    findInReactTree: () => ({ type: function TabAppGrid() { return null; } }),
+    gamepadTabbedPageClasses: { TabCount: 'tab-count' },
+  };
+  const deckyApi = {
+    routerHook: {
+      addPatch(path, fn) { patches.push({ path, fn }); },
+      removePatch(path, fn) { removed.push([path, fn]); },
+    },
+  };
+  const code = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src/libraryTabs.ts'), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(code, {
+    exports, window, document, console,
+    require: name => name === 'react' ? react
+      : name === '@decky/api' ? deckyApi
+      : name === '@decky/ui' ? ui
+      : name === './api' ? api
+      : name === './QuickAccessEntry' ? { default: function QuickAccessEntry() {} }
+      : (() => { throw new Error('unexpected require ' + name); })(),
+    setInterval: (fn, delay) => { const id = ++nextId; intervals.set(id, { fn, delay }); return id; },
+    clearInterval: id => intervals.delete(id),
+    setTimeout: (fn, delay) => { const id = ++nextId; timeouts.set(id, { fn, delay }); return id; },
+    clearTimeout: id => timeouts.delete(id),
+  }, { filename: 'libraryTabs.ts' });
+  return { tabs: exports, counts, intervals, timeouts, patches, removed, window, document };
+}
+
+test('library tabs refresh on startup, visibility and install events without a 10s poll', () => {
+  const h = libraryHarness();
+  h.tabs.startLibraryTabManager();
+  assert.equal(h.counts.installed, 1);
+  assert.equal(h.intervals.size, 1);
+  assert.ok([...h.intervals.values()].every(timer => timer.delay >= 60000));
+  h.document.hidden = true;
+  h.document.visibilityState = 'hidden';
+  h.document.dispatchEvent({ type: 'visibilitychange' });
+  assert.equal(h.intervals.size, 0);
+  const beforeVisible = h.counts.installed;
+  h.document.hidden = false;
+  h.document.visibilityState = 'visible';
+  h.document.dispatchEvent({ type: 'visibilitychange' });
+  assert.ok(h.counts.installed > beforeVisible);
+  assert.equal(h.intervals.size, 1);
+  const beforeInstall = h.counts.installed;
+  h.window.dispatchEvent({ type: 'newfreedeck-installed-changed' });
+  assert.ok(h.counts.installed > beforeInstall);
+  h.tabs.stopLibraryTabManager();
+  assert.equal(h.intervals.size, 0);
+  assert.equal(h.timeouts.size, 0);
+  const frozen = h.counts.installed;
+  h.window.dispatchEvent({ type: 'newfreedeck-installed-changed' });
+  h.document.dispatchEvent({ type: 'visibilitychange' });
+  assert.equal(h.counts.installed, frozen);
+  assert.equal(h.window.listeners.get('newfreedeck-installed-changed').length, 0);
+  assert.equal(h.document.listeners.get('visibilitychange').length, 0);
+});
+
+test('library route patch does not stack and stop unpatches it', () => {
+  const h = libraryHarness();
+  const memoComponent = { type() {
+    const current = h.window.SP_REACT.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher.current;
+    return current.useMemo(() => [[
+      { id: 'AllGames', title: 'All', content: { type() {} }, footer: {} },
+      { id: 'Installed', title: 'Installed', content: {}, footer: {} },
+      { id: 'DesktopApps', title: 'Desktop', content: {}, footer: {} },
+    ], null], []);
+  } };
+  function level2() { return { type: memoComponent }; }
+  function level1() { return { type: level2 }; }
+  const children = { type: level1 };
+  h.tabs.startLibraryTabManager();
+  const route = h.patches[0].fn;
+  route({ path: '/library', children });
+  route({ path: '/library', children });
+  assert.equal(h.counts.after, 1);
+  const ret1 = children.type();
+  const ret2 = ret1.type();
+  ret2.type.type();
+  ret2.type.type();
+  assert.equal(h.counts.replace, 1);
+  assert.equal(h.timeouts.size, 1);
+  h.tabs.stopLibraryTabManager();
+  assert.equal(h.timeouts.size, 0);
+  assert.equal(h.removed.length, 1);
+  assert.equal(h.counts.replace, 1);
+});

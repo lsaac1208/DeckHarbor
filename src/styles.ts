@@ -3,7 +3,9 @@
    ═══════════════════════════════════════════ */
 
 export const LIBRARY_CSS = `
-.freedeck-library{width:100%;height:100vh;display:flex;flex-direction:column;background:#0e141b;color:#cac4d0}
+.freedeck-library{box-sizing:border-box;width:100%;height:100vh;height:100dvh;max-height:100dvh;min-height:0;display:flex;flex-direction:column;overflow:hidden;background:#0e141b;color:#cac4d0}
+.nfd-page{box-sizing:border-box;width:100%;height:100vh;height:100dvh;max-height:100dvh;min-height:0;overflow:hidden}
+.nfd-page>.nfd-content,.nfd-page .nfd-tab-content,.nfd-page .nfd-settings-content{flex:1 1 auto;min-height:0;overflow-x:hidden;overflow-y:auto}
 .freedeck-library-header{display:flex;align-items:center;justify-content:space-between;padding:8px 16px;border-bottom:1px solid rgba(255,255,255,0.06);background:rgba(0,0,0,0.3);flex:0 0 auto}
 .freedeck-library-header-title{font-size:18px;font-weight:700;color:#f4f8fc;margin:0;letter-spacing:0.02em}
 .freedeck-library-empty{flex:1;display:flex;align-items:center;justify-content:center;padding:60px;color:#8b929a;font-size:13px}
@@ -38,6 +40,8 @@ export const LIBRARY_CSS = `
 .nfd-ui .freedeck-library-grid-card-sideinfo-subtitle{display:none}
 .nfd-ui .freedeck-library-grid-card-button{border-radius:6px!important}
 .nfd-ui .freedeck-library-grid-card-cover-wrap{border-radius:6px;background:#25394c}
+.freedeck-library-grid-card-fallback{width:100%;height:100%;display:flex;align-items:center;justify-content:center;border-radius:6px;color:#e7f2fa;font-size:44px;font-weight:700;line-height:1}
+.nfd-shelf-degraded{margin:8px 16px 4px;padding:8px 12px;border-radius:6px;background:rgba(255,196,120,.12);color:#e7d3b0;font-size:12px;line-height:1.5}
 .nfd-ui .freedeck-library-grid-card-focus-state{outline:2px solid #83cfff;outline-offset:3px}
 
 /* ── LoadMoreCard ── */
@@ -55,4 +59,13 @@ export const LIBRARY_CSS = `
    ═══════════════════════════════════════════ */
 export const FOCUS_TRIGGER_CSS = `
 .freedeck-library-grid-card-focus-state{z-index:9999!important;animation-name:ItemFocusAnim-darkGrey;animation-duration:0.1s;animation-timing-function:ease-in-out;animation-fill-mode:forwards}
+@media (prefers-reduced-motion: reduce){
+  .freedeck-library-grid-card-focus-state,
+  .freedeck-library-grid-card-button,
+  .freedeck-library-grid-card-sideinfo,
+  .nfd-ui .nfd-button{
+    animation:none!important;
+    transition:none!important;
+  }
+}
 `;

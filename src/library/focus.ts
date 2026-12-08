@@ -9,6 +9,12 @@ export function findNavigableElement(root: HTMLElement | null | undefined): HTML
   );
 }
 
+export function focusSearchField(root: HTMLElement | null | undefined): boolean {
+  return focusNavigableElementWithRetry(
+    () => (root?.querySelector("input, textarea") as HTMLElement | null) || null,
+  );
+}
+
 export function focusNavigableElement(root: HTMLElement | null | undefined): boolean {
   const target = findNavigableElement(root);
   if (!target) return false;

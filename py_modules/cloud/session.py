@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
+import threading
 import time
 from pathlib import Path
-from typing import Optional
+
+from library_state import atomic_json
 
 from .models import CloudCredential, CloudProviderId
 from .base import CloudProvider
@@ -25,7 +26,7 @@ class SessionStore:
 
     def __init__(self, path: str | Path):
         self._path = Path(path)
-        self._dir = self._path.parent
+        self._lock = threading.Lock()
 
     # ── 公开 API ──────────────────────────
 
@@ -39,15 +40,20 @@ class SessionStore:
 
     def save(self, credential: CloudCredential) -> None:
         """保存凭证。"""
-        all_data = self._read()
-        all_data[credential.provider.value] = _credential_to_dict(credential)
-        self._write(all_data)
+        entry = _credential_to_dict(credential)
+        if _dict_to_credential(credential.provider, entry) is None:
+            raise ValueError(f"Missing required {credential.provider.value} credential")
+        with self._lock:
+            all_data = self._read()
+            all_data[credential.provider.value] = entry
+            self._write(all_data)
 
     def delete(self, provider: CloudProviderId) -> None:
         """删除凭证。"""
-        all_data = self._read()
-        all_data.pop(provider.value, None)
-        self._write(all_data)
+        with self._lock:
+            all_data = self._read()
+            all_data.pop(provider.value, None)
+            self._write(all_data)
 
     def load_all(self) -> dict[CloudProviderId, CloudCredential]:
         """加载全部凭证。"""
@@ -77,13 +83,7 @@ class SessionStore:
             return {}
 
     def _write(self, data: dict) -> None:
-        self._dir.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        tmp.replace(self._path)
+        atomic_json(self._path, data)
 
 
 class SessionManager:
@@ -177,12 +177,15 @@ def _credential_to_dict(cred: CloudCredential) -> dict:
 
 def _dict_to_credential(provider: CloudProviderId, data: dict) -> CloudCredential | None:
     cookie = str(data.get("cookie", "") or "").strip()
-    if not cookie:
+    access_token = str(data.get("access_token", "") or "").strip()
+    if provider == CloudProviderId.TIANYI and not cookie:
+        return None
+    if provider == CloudProviderId.BAIDU and not access_token:
         return None
     return CloudCredential(
         provider=provider,
         cookie=cookie,
-        access_token=str(data.get("access_token", "") or ""),
+        access_token=access_token,
         refresh_token=str(data.get("refresh_token", "") or ""),
         account_name=str(data.get("account_name", "") or ""),
         account_id=str(data.get("account_id", "") or ""),

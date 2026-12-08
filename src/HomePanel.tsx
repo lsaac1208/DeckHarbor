@@ -18,7 +18,11 @@ export default function HomePanel() {
   const { login, loading } = useLoginState({ validateOnMount: true, refreshOnVisible: true });
   const [queue, setQueue] = useState(getDownloadQueue);
   useEffect(() => onDownloadChange(setQueue), []);
-  useEffect(() => { void getDownloadPoller().resumeAll(); }, []);
+  useEffect(() => {
+    const poller = getDownloadPoller();
+    void poller.resumeAll();
+    return () => { poller.stopIfIdle(); };
+  }, []);
   return <div className="nfd-ui nfd-qam"><UIStyles />
     <PageTabs activeTab={tab} onShowTab={setTab} tabs={[
       { id: "home", title: "首页", content: <>
@@ -35,7 +39,7 @@ export default function HomePanel() {
         {!queue.length && <p className="nfd-muted">没有进行中的下载。</p>}
       </> },
       { id: "library", title: "我的游戏", content: <LibraryDashboard compact /> },
-      { id: "about", title: "关于", content: <Section title="DeckHarbor"><p>掌机港 · Steam Deck 游戏库与模拟器管理</p><p className="nfd-muted">社区升级版 · 0.4.6</p><p className="nfd-muted">基于 NewFreedeck 升级开发的 Steam Deck 游戏库与模拟器管理插件。</p><p className="nfd-muted">改进 Decky 原生界面、目录加载、游戏来源与模拟器管理。</p><p className="nfd-muted">管理本地游戏、关联模拟器、导入 ROM，并通过 Steam 启动。</p><ActionButton onClick={() => navigate(SETTINGS_ROUTE)}>打开设置</ActionButton></Section> },
+      { id: "about", title: "关于", content: <Section title="DeckHarbor"><p>掌机港 · Steam Deck 游戏库与模拟器管理</p><p className="nfd-muted">社区升级版 · 0.4.7</p><p className="nfd-muted">基于 NewFreedeck 升级开发的 Steam Deck 游戏库与模拟器管理插件。</p><p className="nfd-muted">改进 Decky 原生界面、目录加载、游戏来源与模拟器管理。</p><p className="nfd-muted">管理本地游戏、关联模拟器、导入 ROM，并通过 Steam 启动。</p><ActionButton onClick={() => navigate(SETTINGS_ROUTE)}>打开设置</ActionButton></Section> },
     ]} />
   </div>;
 }

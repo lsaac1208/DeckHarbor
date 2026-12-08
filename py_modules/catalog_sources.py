@@ -6,8 +6,11 @@ cloud archive downloader, and homebrew compatibility is not assumed.
 from __future__ import annotations
 import asyncio
 import json
+import logging
 from pathlib import Path
 from urllib.parse import quote, urlparse
+
+LOG = logging.getLogger('NewFreedeck')
 
 LEGACY_BASE = 'http://panyiwei.xyz/freedeck-catalog'
 HOMEBREW_URL = 'https://switch.cdn.fortheusers.org/repo.json'
@@ -88,7 +91,13 @@ def steam_item(data, seed):
 def homebrew_items(data, seeds):
     if not isinstance(data, dict) or not isinstance(data.get('packages'), list):
         raise ValueError('4TU 目录格式错误')
-    by_name = {p.get('name'): p for p in data['packages'] if isinstance(p, dict) and p.get('category') == 'game'}
+    by_name = {}
+    for index, package in enumerate(data['packages']):
+        if not isinstance(package, dict) or not isinstance(package.get('name'), str):
+            LOG.warning('Catalog homebrew item %d has an invalid package name', index)
+            continue
+        if package.get('category') == 'game':
+            by_name[package['name']] = package
     result = []
     for seed in seeds:
         raw = by_name.get(seed['source_item_id'])
@@ -119,9 +128,17 @@ class CatalogSources:
 
     async def _request(self, url):
         import aiohttp
+        import os
+        import ssl
+        ssl_ctx = None
+        for ca in ('/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt'):
+            if os.path.isfile(ca):
+                ssl_ctx = ssl.create_default_context(cafile=ca)
+                break
         async with self.network_limit:
             timeout = aiohttp.ClientTimeout(total=7, connect=3)
-            async with aiohttp.ClientSession(timeout=timeout, headers={'User-Agent': 'DeckHarbor/0.4.6'}) as session:
+            connector = aiohttp.TCPConnector(ssl=ssl_ctx) if ssl_ctx is not None else None
+            async with aiohttp.ClientSession(connector=connector, timeout=timeout, headers={'User-Agent': 'DeckHarbor/0.4.7'}) as session:
                 async with session.get(url) as response:
                     response.raise_for_status()
                     chunks = bytearray()
@@ -134,24 +151,29 @@ class CatalogSources:
     async def fetch(self, key):
         if key == 'source-homebrew':
             return homebrew_items(await self.request(HOMEBREW_URL), [s for s in self.seeds if s['source_id'] == 'homebrew'])
-        if key == 'source-steam':
-            seeds = [s for s in self.seeds if s['source_id'] == 'steam']
+        if key in {'source-steam', 'source-flathub'}:
+            source = key.removeprefix('source-')
+            seeds = [s for s in self.seeds if s['source_id'] == source]
+
             async def one(seed):
-                return steam_item(await self.request('https://store.steampowered.com/api/appdetails?appids='+seed['source_item_id']+'&l=schinese'), seed)
+                item_id = seed['source_item_id']
+                if source == 'steam':
+                    url = f'https://store.steampowered.com/api/appdetails?appids={item_id}&l=schinese'
+                    return steam_item(await self.request(url), seed)
+                url = 'https://flathub.org/api/v2/appstream/' + quote(item_id, safe='.')
+                return flathub_item(await self.request(url), seed)
+
             results = await asyncio.gather(*(one(seed) for seed in seeds), return_exceptions=True)
-            if any(isinstance(result, Exception) for result in results):
-                raise ValueError('部分 Steam 条目暂时无法更新，保留本地目录')
-            return results
-        if key == 'source-flathub':
-            seeds = [s for s in self.seeds if s['source_id'] == 'flathub']
-            async def one(seed):
-                return flathub_item(await self.request('https://flathub.org/api/v2/appstream/' + quote(seed['source_item_id'], safe='.')), seed)
-            results = await asyncio.gather(*(one(seed) for seed in seeds), return_exceptions=True)
-            failures = sum(isinstance(r, Exception) for r in results)
-            # Keep the last complete snapshot on partial outages; retry later.
-            if failures:
-                raise ValueError(f'Flathub 有 {failures} 个条目暂时无法更新，保留本地目录')
-            return results
+            items = []
+            for seed, result in zip(seeds, results):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                if isinstance(result, Exception):
+                    LOG.warning('Catalog %s item %s failed (%s): %s',
+                                source, seed['source_item_id'], type(result).__name__, result)
+                else:
+                    items.append(result)
+            return items
         if key == 'all':
             return normalize_items(await self.request(LEGACY_BASE + '/all.json'))
         kind, _, platform = key.partition('-')

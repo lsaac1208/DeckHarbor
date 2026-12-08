@@ -497,6 +497,8 @@ function spliceTabs(result: unknown, deps: unknown[]): unknown {
 /* ── /library 路由补丁 ────────────────────── */
 
 type LibraryRouteProps = { path: string; children: ReactElement };
+type MarkedType = { [LIBRARY_TYPE_MARK]?: boolean };
+const LIBRARY_TYPE_MARK = "__nfdLibraryPatched";
 
 /** 补丁：拦截持有 tabs 数组的 memo 组件的 useMemo（Unifideck 同款）。
  *
@@ -511,25 +513,49 @@ type LibraryRouteProps = { path: string; children: ReactElement };
  *  useMemo 的真实 deps。安装/卸载后 Steam 自身会因 AppState 变化
  *  重渲染库（游戏会立刻出现在"非 Steam"网格里就是证据），该次渲染
  *  中 deps 变化 → useMemo 重算 → spliceTabs 用最新的 AppID 集合
- *  重跑，游戏随即挪进"已安装"。 */
+ *  重跑，游戏随即挪进"已安装"。
+ *
+ *  同一路由元素重渲染只打一次补丁。组件级 unpatch 全部记下，
+ *  停止时按安装逆序拆掉，避免 replacePatch 在共享 memo 上叠层。 */
 function applyLibraryPatch(): () => void {
   let disposed = false;
+  let memoCache: unknown = null;
+  let memoPatchStarted = false;
+  const componentPatches: Patch[] = [];
+
+  const remember = (patch: Patch): Patch => {
+    componentPatches.push(patch);
+    return patch;
+  };
+
+  const unpatchComponents = () => {
+    memoCache = null;
+    memoPatchStarted = false;
+    while (componentPatches.length) {
+      const patch = componentPatches.pop();
+      if (!patch || patch.hasUnpatched) continue;
+      try { patch.unpatch(); } catch (e) {
+        console.warn("[NewFreedeck] component unpatch failed", e);
+      }
+    }
+  };
 
   const patch = (rawProps: unknown): unknown => {
     if (disposed) return rawProps;
     const props = rawProps as LibraryRouteProps;
-    if (!props?.children) return rawProps;
+    const child = props?.children;
+    if (!child?.type) return rawProps;
+    if ((child.type as MarkedType)[LIBRARY_TYPE_MARK]) return rawProps;
 
     try {
-      afterPatch(
-        props.children as never,
+      remember(afterPatch(
+        child as never,
         "type",
         (_: unknown[], ret1: ReactElement) => {
           if (!ret1?.type) return ret1;
-          let innerPatch: Patch | undefined;
-          let memoCache: unknown;
+          if ((ret1.type as MarkedType)[LIBRARY_TYPE_MARK]) return ret1;
 
-          afterPatch(
+          remember(afterPatch(
             ret1 as never,
             "type",
             (_2: unknown[], ret2: ReactElement) => {
@@ -539,6 +565,7 @@ function applyLibraryPatch(): () => void {
                 ret2t.type = memoCache as ReactComponentWithType["type"];
                 return ret2;
               }
+              if (memoPatchStarted) return ret2;
               const origMemoComponent = ret2t.type.type as (...args: unknown[]) => unknown;
               // 新 Steam 构建某些渲染路径上 .type.type 可能为 null——
               // 包装 undefined 会炸掉整个库 tab。原样放行。
@@ -546,8 +573,9 @@ function applyLibraryPatch(): () => void {
                 diag("patch-bail-no-memo", {});
                 return ret2;
               }
+              memoPatchStarted = true;
               wrapReactType(ret2 as never);
-              innerPatch = replacePatch(
+              remember(replacePatch(
                 ret2t.type as never,
                 "type",
                 (args: unknown[]) => {
@@ -572,15 +600,18 @@ function applyLibraryPatch(): () => void {
                     hooks.useMemo = realUseMemo;
                   }
                 },
-              );
+              ));
               memoCache = ret2t.type;
+              (ret2t.type as MarkedType)[LIBRARY_TYPE_MARK] = true;
               diag("patch-installed", { level2: true });
               return ret2;
             },
-          );
+          ));
+          (ret1.type as MarkedType)[LIBRARY_TYPE_MARK] = true;
           return ret1;
         },
-      );
+      ));
+      (child.type as MarkedType)[LIBRARY_TYPE_MARK] = true;
       diag("patch-wired", { hasChildren: true });
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -593,6 +624,7 @@ function applyLibraryPatch(): () => void {
   routerHook.addPatch("/library", patch as never);
   return () => {
     disposed = true;
+    unpatchComponents();
     try {
       routerHook.removePatch("/library", patch as never);
     } catch (e) {
@@ -603,6 +635,7 @@ function applyLibraryPatch(): () => void {
 
 /* ── 启动 / 停止 ──────────────────────────── */
 
+const INSTALLED_FALLBACK_MS = 60_000;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let disposePatch: (() => void) | null = null;
 
@@ -610,17 +643,40 @@ function onInstallStateEvent(): void {
   void refreshInstalledAppIds();
 }
 
-/** 插件入口调用：挂载库 tab 补丁 + 启动已安装状态轮询。 */
+function onLibraryVisibility(): void {
+  if (document.visibilityState === "visible") void refreshInstalledAppIds();
+  ensureFallbackPolling();
+}
+
+/** 页面可见时的慢兜底。隐藏后立刻停表，避免后台每 10 秒打一次已安装列表。 */
+function ensureFallbackPolling(): void {
+  if (typeof document !== "undefined" && document.hidden) {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    return;
+  }
+  if (pollTimer !== null) return;
+  pollTimer = setInterval(() => {
+    if (typeof document !== "undefined" && document.hidden) {
+      ensureFallbackPolling();
+      return;
+    }
+    void refreshInstalledAppIds();
+  }, INSTALLED_FALLBACK_MS);
+}
+
+/** 插件入口调用：挂载库 tab 补丁，并在启动、安装变化和重新可见时刷新。 */
 export function startLibraryTabManager(): void {
   if (disposePatch) return;
   disposePatch = applyLibraryPatch();
   void refreshInstalledAppIds();
   void refreshLibrarySettings();
   window.addEventListener("newfreedeck-settings-changed", refreshLibrarySettings);
-  // 后端文件读取很轻量——轮询兜底（覆盖商店页/其他入口的安装）
-  pollTimer = setInterval(() => void refreshInstalledAppIds(), 10000);
-  // 安装 overlay 完成导入后立即刷新
   window.addEventListener("newfreedeck-installed-changed", onInstallStateEvent);
+  document.addEventListener("visibilitychange", onLibraryVisibility);
+  ensureFallbackPolling();
   console.log("[NewFreedeck] library tab manager started");
 }
 
@@ -631,6 +687,8 @@ export function stopLibraryTabManager(): void {
     clearInterval(pollTimer);
     pollTimer = null;
   }
+  resetHydrationRetry();
   window.removeEventListener("newfreedeck-installed-changed", onInstallStateEvent);
   window.removeEventListener("newfreedeck-settings-changed", refreshLibrarySettings);
+  document.removeEventListener("visibilitychange", onLibraryVisibility);
 }

@@ -84,6 +84,7 @@ class QrLoginManager:
 
     def __init__(self, session_store):
         self._store = session_store
+        self._closed = False
         self._lock = asyncio.Lock()
         self._state = QrSessionState()
         self._context: Optional[Dict[str, Any]] = None
@@ -122,10 +123,14 @@ class QrLoginManager:
     async def start_qr_login(self) -> dict:
         """启动 QR 登录会话。"""
         async with self._lock:
+            if self._closed:
+                raise LoginFailedError("二维码服务已停止")
             await self._close_context()
 
             # 先快速检查已有登录态
             check = await self.check_login_state()
+            if self._closed:
+                raise LoginFailedError("二维码服务已停止")
             if check["logged_in"]:
                 self._set_state(
                     session_id="", stage="completed",
@@ -168,9 +173,11 @@ class QrLoginManager:
                     diagnostics={"source": "qr_api", "created_at": created_at},
                 )
                 return self._state_to_dict()
+            except asyncio.CancelledError:
+                await self._close_context()
+                raise
             except Exception as exc:
-                await self._safe_close(client)
-                self._context = None
+                await self._close_context()
                 self._set_state(
                     stage="failed",
                     message=f"二维码会话启动失败：{exc}",
@@ -322,6 +329,10 @@ class QrLoginManager:
                 diagnostics=poll_diag,
             )
             return self._state_to_dict()
+
+    async def close(self):
+        self._closed = True
+        await self._close_context()
 
     async def stop_qr_login(self, session_id: str = "") -> dict:
         """停止 QR 登录会话。"""
@@ -551,11 +562,9 @@ class QrLoginManager:
         }
 
     async def _close_context(self):
-        ctx = self._context
-        if ctx is None:
-            return
-        await self._safe_close(ctx.get("client"))
-        self._context = None
+        ctx, self._context = self._context, None
+        if ctx is not None:
+            await self._safe_close(ctx.get("client"))
 
     async def _safe_close(self, client):
         if not isinstance(client, aiohttp.ClientSession):

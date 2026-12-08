@@ -12,21 +12,188 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import html
+import ipaddress
 import logging
 import os
+import re
+import secrets
+import socket
+import ssl
+import tempfile
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
+
+import aiohttp
 from aiohttp import web
+from yarl import URL
 
 _LOGGER = logging.getLogger("NewFreedeck")
+_COVER_MAX_BYTES = 5 * 1024 * 1024
+_COVER_DISK_MAX_BYTES = 150 * 1024 * 1024
+_COVER_FAILURE_TTL = 60
+_COVER_HOSTS = {
+    "panyiwei.xyz", "thumbnails.libretro.com", "shared.akamai.steamstatic.com",
+    "cdn.akamai.steamstatic.com", "steamcdn-a.akamaihd.net", "shared.fastly.steamstatic.com",
+    "dl.flathub.org", "cdn2.steamgriddb.com", "images.igdb.com", "raw.githubusercontent.com",
+    "cloud.189.cn",
+}
+_COVER_SUFFIXES = (
+    ".steamstatic.com", ".steamusercontent.com", ".akamaihd.net", ".libretro.com",
+    ".flathub.org", ".steamgriddb.com", ".igdb.com", ".panyiwei.xyz",
+)
+
+
+def _system_ssl_context() -> ssl.SSLContext:
+    for ca in ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"):
+        if os.path.isfile(ca):
+            return ssl.create_default_context(cafile=ca)
+    return ssl.create_default_context()
+
+
+def _validate_cover_url(raw: str) -> URL:
+    url = URL(raw)
+    host = url.raw_host
+    if (
+        url.scheme not in {"http", "https"} or not host or url.user is not None
+        or url.password is not None or url.port != (443 if url.scheme == "https" else 80)
+        or (host not in _COVER_HOSTS and not host.endswith(_COVER_SUFFIXES))
+    ):
+        raise ValueError("untrusted cover URL")
+    return url.with_fragment(None)
+
+
+_STEAM302_PROXY_HOSTS = {
+    "shared.akamai.steamstatic.com",
+    "cdn.akamai.steamstatic.com",
+    "steamcdn-a.akamaihd.net",
+    "shared.fastly.steamstatic.com",
+    "raw.githubusercontent.com",
+}
+_STEAM302_PROXY_SUFFIXES = (
+    ".steamstatic.com",
+    ".steamusercontent.com",
+    ".akamaihd.net",
+)
+
+
+def _public_ip(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not (ip.is_private or ip.is_reserved or ip.is_multicast)
+
+
+def _allow_loopback_proxy(host: str, port: int, address: str) -> bool:
+    """Allow SteamCommunity 302 local loopback proxy for allowlisted Steam/GitHub hosts on 80/443."""
+    if port not in (80, 443):
+        return False
+    ip = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if not ip.is_loopback:
+        return False
+    normalized = host.lower().rstrip(".")
+    return normalized in _STEAM302_PROXY_HOSTS or normalized.endswith(_STEAM302_PROXY_SUFFIXES)
+
+
+class _CoverResolver(aiohttp.abc.AbstractResolver):
+    """Validate DNS results before the connector uses those same addresses."""
+
+    def __init__(self):
+        self._resolver = aiohttp.DefaultResolver()
+
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        addresses = await self._resolver.resolve(host, port, family)
+        if not addresses or any(
+            not _public_ip(item["host"]) and not _allow_loopback_proxy(host, port, item["host"])
+            for item in addresses
+        ):
+            raise OSError("cover host resolved to a non-public address")
+        return addresses
+
+    async def close(self):
+        await self._resolver.close()
+
+
+def _image_mime(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 16 and data[:4] == b"RIFF" and data[8:16] in (b"WEBPVP8 ", b"WEBPVP8L", b"WEBPVP8X"):
+        return "image/webp"
+    if len(data) >= 16 and data[4:8] == b"ftyp":
+        box_size = int.from_bytes(data[:4], "big")
+        if 16 <= box_size <= len(data) and box_size % 4 == 0:
+            avif_brands = (b"avif", b"avis")
+            if data[8:12] in avif_brands or any(data[i:i + 4] in avif_brands for i in range(16, box_size, 4)):
+                return "image/avif"
+    return None
+
+
+def _read_cover_disk(path: Path) -> tuple[bytes, str] | None:
+    try:
+        with path.open("rb") as file:
+            data = file.read(_COVER_MAX_BYTES + 1)
+        mime = _image_mime(data)
+        if len(data) > _COVER_MAX_BYTES or mime is None:
+            path.unlink(missing_ok=True)
+            return None
+        return data, mime
+    except OSError:
+        return None
+
+
+def _prune_cover_disk(root: Path) -> None:
+    files = []
+    total = 0
+    for path in root.glob("*/*"):
+        if not re.fullmatch(r"[a-f0-9]{32}", path.name) or path.is_symlink():
+            continue
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
+        files.append((stat.st_mtime_ns, stat.st_size, path))
+        total += stat.st_size
+    if total > _COVER_DISK_MAX_BYTES:
+        for _, size, path in sorted(files):
+            path.unlink(missing_ok=True)
+            total -= size
+            if total <= _COVER_DISK_MAX_BYTES:
+                break
 
 
 def _write_cover_disk(path: Path, data: bytes) -> None:
-    """线程池安全地将封面数据写入磁盘。"""
-    with open(path, "wb") as f:
-        f.write(data)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".cover-")
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+class BaiduOAuthState:
+    def __init__(self):
+        self._pending: OrderedDict[str, float] = OrderedDict()
+
+    def issue(self) -> str:
+        state = secrets.token_urlsafe(32)
+        self._pending[state] = time.monotonic() + 600
+        if len(self._pending) > 32:
+            self._pending.popitem(last=False)
+        return state
+
+    def consume(self, state: str) -> bool:
+        return self._pending.pop(state, 0) > time.monotonic()
 
 
 # ── 封面缓存 ─────────────────────────────
@@ -35,7 +202,7 @@ class CoverCache:
     """LRU 内存缓存：存储封面图片字节 + content-type。"""
 
     def __init__(self, max_items: int = 300, max_bytes: int = 80 * 1024 * 1024):
-        self._store: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
+        self._store: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
         self._max_items = max_items
         self._max_bytes = max_bytes
         self._cur_bytes = 0
@@ -45,20 +212,20 @@ class CoverCache:
         if entry is None:
             return None
         self._store.move_to_end(key)
-        return entry[:2]
+        return entry
 
     def set(self, key: str, data: bytes, content_type: str):
-        if key in self._store:
-            _, old_ct, _ = self._store[key]
-            self._cur_bytes -= len(data)
+        old = self._store.pop(key, None)
+        if old is not None:
+            self._cur_bytes -= len(old[0])
         size = len(data)
-        while (len(self._store) >= self._max_items or
-               self._cur_bytes + size > self._max_bytes) and self._store:
-            _, (old_data, _, _) = self._store.popitem(last=False)
+        if size > self._max_bytes or self._max_items <= 0:
+            return
+        while len(self._store) >= self._max_items or self._cur_bytes + size > self._max_bytes:
+            _, (old_data, _) = self._store.popitem(last=False)
             self._cur_bytes -= len(old_data)
-        self._store[key] = (data, content_type, time.monotonic())
+        self._store[key] = (data, content_type)
         self._cur_bytes += size
-        self._store.move_to_end(key)
 
     def stats(self) -> dict:
         return {"items": len(self._store), "bytes": self._cur_bytes}
@@ -86,45 +253,58 @@ class TianyiHttpRoutes:
     绑定到 aiohttp Application 上。
     """
 
-    def __init__(self, qr_login_manager: Any):
+    def __init__(self, qr_login_manager: Any, *, store=None, oauth_state=None):
         self._qr = qr_login_manager
-        self._cover_session: Any = None   # 共享 aiohttp ClientSession（连接池）
+        self._store = store if store is not None else getattr(qr_login_manager, "_store", None)
+        self._oauth_state = oauth_state if oauth_state is not None else BaiduOAuthState()
+        self._cover_session: aiohttp.ClientSession | None = None
+        self._cover_resolver: _CoverResolver | None = None
         self._cover_cache = CoverCache()
         self._cover_disk_dir: Path | None = None
+        self._cover_disk_lock = asyncio.Lock()
+        self._cover_disk_pruned = False
+        self._cover_inflight: dict[str, asyncio.Task] = {}
+        self._cover_negative: OrderedDict[str, float] = OrderedDict()
+        self._cover_host_failures: OrderedDict[str, tuple[int, float]] = OrderedDict()
+        self._closed = False
 
     @staticmethod
     def _cover_disk_key(url: str) -> str:
-        """URL → 安全文件名（SHA256 前 32 位 hex）。"""
-        import hashlib
         return hashlib.sha256(url.encode()).hexdigest()[:32]
 
     def _cover_disk_path(self, url: str) -> Path:
-        """获取封面磁盘路径（使用可写目录）。"""
         if self._cover_disk_dir is None:
             home = os.environ.get("DECKY_USER_HOME", os.path.expanduser("~"))
-            base = Path(home) / ".local" / "share" / "NewFreedeck" / "cache" / "covers"
-            base.mkdir(parents=True, exist_ok=True)
-            self._cover_disk_dir = base
+            self._cover_disk_dir = Path(home) / ".local" / "share" / "NewFreedeck" / "cache" / "covers"
         key = self._cover_disk_key(url)
-        # 两层子目录避免单目录文件过多
-        sub = self._cover_disk_dir / key[:2]
-        sub.mkdir(parents=True, exist_ok=True)
-        return sub / key
+        return self._cover_disk_dir / key[:2] / key
 
     async def _ensure_cover_session(self):
-        if self._cover_session is None or self._cover_session.closed:
-            import aiohttp, ssl
-            ssl_ctx = ssl.create_default_context()
-            ssl_ctx.check_hostname = False
-            ssl_ctx.verify_mode = ssl.CERT_NONE
-            conn = aiohttp.TCPConnector(
-                limit=20, limit_per_host=8, ttl_dns_cache=300,
-                ssl=ssl_ctx,
+        if self._cover_session is None:
+            self._cover_resolver = _CoverResolver()
+            connector = aiohttp.TCPConnector(
+                resolver=self._cover_resolver,
+                ssl=_system_ssl_context(),
+                limit=20,
+                limit_per_host=8,
+                ttl_dns_cache=300,
             )
             self._cover_session = aiohttp.ClientSession(
-                connector=conn,
-                timeout=aiohttp.ClientTimeout(total=10),
+                connector=connector, timeout=aiohttp.ClientTimeout(total=8, connect=4),
+                cookie_jar=aiohttp.DummyCookieJar(),
             )
+
+    async def close(self):
+        self._closed = True
+        tasks = list(self._cover_inflight.values())
+        for task in tasks:
+            task.cancel()
+        if self._cover_session is not None:
+            await self._cover_session.close()
+        if self._cover_resolver is not None:
+            await self._cover_resolver.close()
+        if tasks:
+            await asyncio.wait(tasks, timeout=0.5)
 
     def setup(self, app: web.Application) -> None:
         """注册所有路由到 aiohttp app。"""
@@ -173,10 +353,12 @@ class TianyiHttpRoutes:
         code = request.query.get("code", "")
         error = request.query.get("error", "")
         error_desc = request.query.get("error_description", "")
+        if not self._oauth_state.consume(request.query.get("state", "")):
+            return web.Response(text="OAuth state 无效或已过期，请重新授权", status=400)
         if error:
             return web.Response(
                 text=f"<html><body style='font-family:sans-serif;text-align:center;padding-top:60px;'>"
-                     f"<h3 style='color:red;'>授权失败</h3><p>{error_desc or error}</p></body></html>",
+                     f"<h3 style='color:red;'>授权失败</h3><p>{html.escape(error_desc or error)}</p></body></html>",
                 content_type="text/html", status=200,
             )
         if not code:
@@ -205,10 +387,8 @@ class TianyiHttpRoutes:
             if token_data.get("access_token"):
                 # 保存到 credentials.json
                 from cloud.models import CloudCredential, CloudProviderId
-                from cloud.session import SessionStore
-                import os as _os
-                sd = _os.path.join(_os.path.expanduser("~"), ".local", "share", "NewFreedeck")
-                store = SessionStore(_os.path.join(sd, "credentials.json"))
+                if self._store is None:
+                    raise RuntimeError("凭证存储未初始化")
                 cred = CloudCredential(
                     provider=CloudProviderId.BAIDU,
                     cookie="",
@@ -217,71 +397,134 @@ class TianyiHttpRoutes:
                     account_name="",
                     raw_extra={"app_key": FREEDECK_BAIDU_APP_KEY, "secret_key": FREEDECK_BAIDU_SECRET_KEY},
                 )
-                store.save(CloudProviderId.BAIDU, cred)
+                self._store.save(cred)
                 success = True
         except Exception as e:
             error_msg = str(e)
 
         if success:
-            html = """<!DOCTYPE html>
+            page = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>授权成功</title>
 <style>body{font-family:sans-serif;text-align:center;padding-top:80px;background:#1a1a2e;color:#eee;}
 .success{color:#4ecca3;font-size:48px;margin-bottom:16px;}p{color:#999;}</style></head>
 <body><div class="success">&#10004;</div><h2>授权成功</h2><p>可以关闭此页面</p></body></html>"""
         else:
-            html = f"""<!DOCTYPE html>
+            page = f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>授权失败</title>
 <style>body{{font-family:sans-serif;text-align:center;padding-top:80px;background:#1a1a2e;color:#eee;}}
 .fail{{color:#e74c4c;font-size:48px;margin-bottom:16px;}}p{{color:#999;}}</style></head>
-<body><div class="fail">&#10008;</div><h2>授权失败</h2><p>{error_msg or '未知错误'}</p></body></html>"""
-        return web.Response(text=html, content_type="text/html")
+<body><div class="fail">&#10008;</div><h2>授权失败</h2><p>{html.escape(error_msg or '未知错误')}</p></body></html>"""
+        return web.Response(text=page, content_type="text/html")
 
     # ── 封面代理 ──────────────────────────
 
     async def _handle_cover_proxy(self, request: web.Request) -> web.Response:
-        """代理封面图片 — 内存缓存 → 磁盘缓存 → 源站回源。"""
-        url = request.query.get("url", "")
-        if not url or not url.startswith("http"):
+        try:
+            url = _validate_cover_url(request.query.get("url", ""))
+        except ValueError:
             return web.Response(text="bad url", status=400)
 
-        cache_headers = {"Cache-Control": "public, max-age=86400"}
+        if self._closed:
+            return web.Response(text="cover proxy stopped", status=503)
 
-        # ① 内存缓存命中
-        cached = self._cover_cache.get(url)
-        if cached is not None:
-            body, ct = cached
-            return web.Response(body=body, content_type=ct, headers=cache_headers)
+        key = str(url)
+        cached = self._cover_cache.get(key)
+        if cached is None:
+            if self._cover_negative.get(key, 0) > time.monotonic():
+                return web.Response(text="cover unavailable", status=502)
+            task = self._cover_inflight.get(key)
+            if task is None:
+                task = asyncio.create_task(self._load_cover(url))
+                self._cover_inflight[key] = task
+                task.add_done_callback(lambda _: self._cover_inflight.pop(key, None))
+            cached = await asyncio.shield(task)
 
-        # ② 磁盘缓存命中 → 升入内存 → 返回
-        disk_path = self._cover_disk_path(url)
-        if disk_path.exists():
-            try:
-                loop = asyncio.get_event_loop()
-                body = await loop.run_in_executor(None, disk_path.read_bytes)
-                ct = "image/png"
-                self._cover_cache.set(url, body, ct)
-                return web.Response(body=body, content_type=ct, headers=cache_headers)
-            except Exception:
-                pass
+        if cached is None:
+            return web.Response(text="cover unavailable", status=502)
+        body, mime = cached
+        return web.Response(body=body, content_type=mime, headers={"Cache-Control": "public, max-age=86400"})
 
-        # ③ 回源拉取 → 写内存 + 写磁盘 → 返回
+    async def _load_cover(self, url: URL) -> tuple[bytes, str] | None:
+        key = str(url)
+        path = self._cover_disk_path(key)
         try:
-            await self._ensure_cover_session()
-            async with self._cover_session.get(url) as resp:
-                body = await resp.read()
-                ct = resp.content_type or "image/png"
-                self._cover_cache.set(url, body, ct)
-                # 异步写磁盘，避免阻塞事件循环
-                try:
-                    loop = asyncio.get_event_loop()
-                    disk_path.parent.mkdir(parents=True, exist_ok=True)
-                    await loop.run_in_executor(None, _write_cover_disk, disk_path, body)
-                except Exception:
-                    pass
-                return web.Response(body=body, content_type=ct, headers=cache_headers)
-        except Exception as e:
-            _LOGGER.warning("Cover proxy failed for %s: %s", url[:120], e)
-            return web.Response(text=str(e), status=502)
+            if not self._cover_disk_pruned:
+                async with self._cover_disk_lock:
+                    if not self._cover_disk_pruned:
+                        await asyncio.to_thread(_prune_cover_disk, path.parent.parent)
+                        self._cover_disk_pruned = True
+        except OSError:
+            pass
+
+        cached = await asyncio.to_thread(_read_cover_disk, path)
+        if cached is not None:
+            self._cover_cache.set(key, *cached)
+            return cached
+
+        try:
+            cached = await asyncio.wait_for(self._fetch_cover(url), timeout=10)
+        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as error:
+            self._cover_negative[key] = time.monotonic() + _COVER_FAILURE_TTL
+            self._cover_negative.move_to_end(key)
+            if len(self._cover_negative) > 1024:
+                self._cover_negative.popitem(last=False)
+            _LOGGER.debug("Cover fetch failed for %s: %s", url.host, error)
+            return None
+
+        self._cover_cache.set(key, *cached)
+        try:
+            async with self._cover_disk_lock:
+                await asyncio.to_thread(self._store_cover_disk, path, cached[0])
+        except OSError:
+            pass
+        return cached
+
+    @staticmethod
+    def _store_cover_disk(path: Path, body: bytes) -> None:
+        _write_cover_disk(path, body)
+        _prune_cover_disk(path.parent.parent)
+
+    async def _fetch_cover(self, url: URL) -> tuple[bytes, str]:
+        await self._ensure_cover_session()
+        for _ in range(6):
+            host = url.raw_host
+            failures, retry_at = self._cover_host_failures.get(host, (0, 0))
+            now = time.monotonic()
+            if retry_at > now:
+                raise ValueError("cover host backing off")
+            try:
+                async with self._cover_session.get(url, allow_redirects=False) as resp:
+                    self._cover_host_failures.pop(host, None)
+                    if resp.status in {301, 302, 303, 307, 308}:
+                        location = resp.headers.get("Location")
+                        if not location:
+                            raise ValueError("missing cover redirect")
+                        url = _validate_cover_url(str(url.join(URL(location))))
+                        continue
+                    if resp.status != 200 or not resp.content_type.startswith("image/"):
+                        raise ValueError(f"invalid cover response ({resp.status}, {resp.content_type})")
+                    if resp.content_length is not None and resp.content_length > _COVER_MAX_BYTES:
+                        raise ValueError("cover exceeds size limit")
+
+                    body = bytearray()
+                    async for chunk in resp.content.iter_chunked(65536):
+                        body.extend(chunk)
+                        if len(body) > _COVER_MAX_BYTES:
+                            raise ValueError("cover exceeds size limit")
+                    data = bytes(body)
+                    mime = _image_mime(data)
+                    if mime is None:
+                        raise ValueError("invalid cover image")
+                    return data, mime
+            except (aiohttp.ClientConnectionError, asyncio.TimeoutError, OSError):
+                failures += 1
+                delay = min(60, 2 ** min(failures, 6)) if failures >= 2 else 0
+                self._cover_host_failures[host] = (failures, time.monotonic() + delay)
+                self._cover_host_failures.move_to_end(host)
+                if len(self._cover_host_failures) > 256:
+                    self._cover_host_failures.popitem(last=False)
+                raise
+        raise ValueError("too many cover redirects")
 
     # ── 登录检查 ──────────────────────────
 

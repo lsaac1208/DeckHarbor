@@ -11,12 +11,11 @@ from __future__ import annotations
 
 import os
 import socket
-import subprocess
-import time
+import logging
+import tempfile
 import uuid
 import asyncio
-import json as _json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 import aiohttp
@@ -28,11 +27,13 @@ ARIA2_CONF = {
     "allow-overwrite": "true",
     "auto-file-renaming": "false",
     "max-concurrent-downloads": "5",
-    "max-connection-per-server": "16",
-    "split": "16",
+    "max-connection-per-server": "8",
+    "split": "8",
     "min-split-size": "1M",
-    "max-tries": "0",              # 无限重试
-    "retry-wait": "5",
+    "max-tries": "5",
+    "retry-wait": "10",
+    "max-file-not-found": "3",
+    "log-level": "warn",
     "connect-timeout": "10",
     "timeout": "30",
     "file-allocation": "none",     # Steam Deck SD 卡不预分配
@@ -41,6 +42,8 @@ ARIA2_CONF = {
     "always-resume": "true",
     "summary-interval": "0",       # 不输出摘要日志
 }
+
+_LOGGER = logging.getLogger("NewFreedeck")
 
 UA = (
     "Mozilla/5.0 (X11; Linux x86_64; Valve Steam Gamepad) "
@@ -83,6 +86,35 @@ def _binary_path(plugin_dir: str) -> str:
     raise RuntimeError(f"aria2c not found at {path}")
 
 
+def _prune_session(path: str, active_gids: set[str]) -> None:
+    """Keep only session entries owned by DeckHarbor before aria2 can resume them."""
+    try:
+        with open(path, "rb") as session:
+            lines = session.readlines()
+    except FileNotFoundError:
+        return
+
+    tracked = {gid.encode() for gid in active_gids}
+    kept = []
+    entry = []
+    for line in [*lines, b""]:
+        if not line.startswith((b" ", b"\t")):
+            if any(option.strip().removeprefix(b"gid=") in tracked
+                   for option in entry[1:] if option.strip().startswith(b"gid=")):
+                kept.extend(entry)
+            entry = []
+        entry.append(line)
+
+    fd, temp = tempfile.mkstemp(prefix=".aria2-session-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as session:
+            session.writelines(kept)
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
 # ── aria2 JSON-RPC 客户端 ────────────────
 
 class Aria2Rpc:
@@ -92,6 +124,7 @@ class Aria2Rpc:
         self._url = url
         self._secret = secret
         self._counter = 0
+        self._session: aiohttp.ClientSession | None = None
 
     async def call(self, method: str, params: Optional[List[Any]] = None) -> Any:
         self._counter += 1
@@ -101,10 +134,10 @@ class Aria2Rpc:
             "method": method,
             "params": [f"token:{self._secret}"] + (params or []),
         }
-        timeout = aiohttp.ClientTimeout(total=12)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(self._url, json=payload) as resp:
-                data = await resp.json(content_type=None)
+        if self._session is None:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12))
+        async with self._session.post(self._url, json=payload) as resp:
+            data = await resp.json(content_type=None)
         if not isinstance(data, dict):
             raise RuntimeError("aria2 响应格式异常")
         err = data.get("error")
@@ -112,6 +145,26 @@ class Aria2Rpc:
             msg = err.get("message", "unknown") if isinstance(err, dict) else str(err)
             raise RuntimeError(f"aria2 RPC error: {msg}")
         return data.get("result")
+
+    async def close(self) -> None:
+        if self._session is not None:
+            await self._session.close()
+
+    async def reconcile(self, active_gids: set[str]) -> None:
+        active = await self.call("aria2.tellActive", [["gid"]])
+        tasks = list(active)
+        offset = 0
+        while True:
+            waiting = await self.call("aria2.tellWaiting", [offset, 100, ["gid"]])
+            tasks.extend(waiting)
+            if len(waiting) < 100:
+                break
+            offset += len(waiting)
+        orphaned = {task["gid"] for task in tasks} - active_gids
+        for gid in orphaned:
+            await self.remove(gid)
+        if orphaned:
+            await self.call("aria2.saveSession")
 
     async def health(self) -> bool:
         try:
@@ -123,7 +176,7 @@ class Aria2Rpc:
     # ── 便捷方法 ──
 
     async def add_uri(self, uri: str, dir_: str, out: str,
-                      cookie: str = "", split: int = 16) -> str:
+                      cookie: str = "", split: int = 8) -> str:
         headers = [
             f"User-Agent: {UA}",
             "Referer: https://cloud.189.cn/",
@@ -135,8 +188,8 @@ class Aria2Rpc:
             "dir": dir_,
             "out": out,
             "header": headers,
-            "split": str(min(split, 16)),
-            "max-connection-per-server": "16",
+            "split": str(min(split, int(ARIA2_CONF["split"]))),
+            "max-connection-per-server": ARIA2_CONF["max-connection-per-server"],
             "continue": "true",
             "allow-overwrite": "true",
             "auto-file-renaming": "false",
@@ -178,14 +231,17 @@ class DownloadEngine:
         self._plugin_dir = plugin_dir
         self._work_dir = os.path.realpath(work_dir)
         os.makedirs(self._work_dir, exist_ok=True)
-        self._proc: Optional[subprocess.Popen] = None
+        self._proc: asyncio.subprocess.Process | None = None
         self.rpc: Optional[Aria2Rpc] = None
 
     @property
     def ready(self) -> bool:
         return self.rpc is not None
 
-    async def start(self) -> None:
+    async def start(self, active_gids: set[str] | None = None) -> None:
+        if self.ready:
+            return
+        active_gids = set(active_gids or ())
         bin_ = _binary_path(self._plugin_dir)
         try:
             mode = os.stat(bin_).st_mode
@@ -198,6 +254,8 @@ class DownloadEngine:
         secret = uuid.uuid4().hex
         session_file = os.path.join(self._work_dir, "aria2.session")
 
+        await asyncio.to_thread(_prune_session, session_file, active_gids)
+
         args = [
             bin_,
             "--enable-rpc=true",
@@ -206,28 +264,12 @@ class DownloadEngine:
             "--rpc-listen-port", str(port),
             "--rpc-secret", secret,
             "--dir", self._work_dir,
-            "--continue=true",
-            "--max-concurrent-downloads=5",
-            "--max-connection-per-server=16",
-            "--split=16",
-            "--min-split-size=1M",
-            "--max-tries=0",
-            "--retry-wait=5",
-            "--connect-timeout=10",
-            "--timeout=30",
-            "--file-allocation=none",
-            "--disk-cache=32M",
-            "--check-integrity=true",
-            "--always-resume=true",
-            "--allow-overwrite=true",
-            "--auto-file-renaming=false",
+            *(f"--{key}={value}" for key, value in ARIA2_CONF.items()),
             "--daemon=false",
-            "--summary-interval=0",
             "--save-session", session_file,
             "--save-session-interval=15",
             "--input-file", session_file if os.path.exists(session_file) else "/dev/null",
             "--log", os.path.join(self._work_dir, "aria2.log"),
-            "--log-level=notice",
         ]
         # CA 证书
         for ca in ("/etc/ssl/certs/ca-certificates.crt",
@@ -237,32 +279,60 @@ class DownloadEngine:
                 args.extend(["--ca-certificate", ca])
                 break
 
-        self._proc = subprocess.Popen(
-            args,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            cwd=self._work_dir,
-        )
-
         rpc = Aria2Rpc(f"http://127.0.0.1:{port}/jsonrpc", secret)
-        for _ in range(30):
-            if await rpc.health():
-                self.rpc = rpc
-                return
-            await asyncio.sleep(0.2)
-
-        self.stop()
-        raise RuntimeError("aria2c RPC 启动超时")
-
-    def stop(self):
-        if self.rpc:
-            self.rpc = None
-        if self._proc and self._proc.poll() is None:
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                cwd=self._work_dir,
+            )
+            for _ in range(30):
+                if self._proc.returncode is not None:
+                    raise RuntimeError(f"aria2c exited with status {self._proc.returncode}")
+                if await rpc.health():
+                    await asyncio.wait_for(rpc.reconcile(active_gids), timeout=2)
+                    self.rpc = rpc
+                    return
+                await asyncio.sleep(0.2)
+            raise RuntimeError("aria2c RPC 启动超时")
+        except BaseException:
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=3)
-            except Exception:
+                await rpc.close()
+            finally:
+                await self.stop()
+            raise
+
+    async def stop(self) -> None:
+        rpc, self.rpc = self.rpc, None
+        proc, self._proc = self._proc, None
+        try:
+            if rpc is not None:
+                await rpc.close()
+        finally:
+            if proc is not None:
+                await self._stop_process(proc)
+
+    @staticmethod
+    async def _stop_process(proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=0.5)
+            return
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            if proc.returncode is None:
                 try:
-                    self._proc.kill()
-                except Exception:
+                    proc.kill()
+                except ProcessLookupError:
                     pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=0.5)
+        except asyncio.TimeoutError:
+            _LOGGER.warning("aria2c process exit was not reported after SIGKILL")

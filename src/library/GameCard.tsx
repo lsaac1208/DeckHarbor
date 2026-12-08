@@ -34,21 +34,11 @@ export const GameCard = memo(function GameCard(props: {
   const title = item.title_zh || item.title || "";
   const subtitle = title !== item.title_en && item.title_en ? item.title_en : "";
   const size = item.size_text || "";
-  const preloadedRef = useRef(false);
 
   const onFocus = useCallback(() => {
     setSideLeft(gridIndex % columns === columns - 1);
     onFocusIndex?.(gridIndex);
-    // 聚焦时预热当前封面到浏览器缓存
-    if (!preloadedRef.current && cover) {
-      preloadedRef.current = true;
-      const link = document.createElement("link");
-      link.rel = "preload";
-      link.as = "image";
-      link.href = cover;
-      document.head.appendChild(link);
-    }
-  }, [columns, gridIndex, onFocusIndex, cover]);
+  }, [columns, gridIndex, onFocusIndex]);
 
   useEffect(() => {
     if (rootRef.current) cardRefs.current.set(gridIndex, rootRef.current);
@@ -106,7 +96,9 @@ export const GameCard = memo(function GameCard(props: {
                 referrerPolicy="no-referrer"
                 onError={() => setImgErr(true)}
               />
-            ) : null}
+            ) : (
+              <CoverFallback title={title} />
+            )}
           </div>
 
           {/* 侧边信息 */}
@@ -130,6 +122,20 @@ export const GameCard = memo(function GameCard(props: {
     </div>
   );
 });
+
+export function CoverFallback({ title }: { title: string }) {
+  const letter = Array.from(title.trim())[0] || "?";
+  const hue = ((letter.codePointAt(0) || 210) * 17) % 36 + 196;
+  return (
+    <div
+      className="freedeck-library-grid-card-fallback"
+      aria-hidden="true"
+      style={{ background: `linear-gradient(165deg, hsl(${hue} 42% 36%), #152433)` }}
+    >
+      <span>{letter}</span>
+    </div>
+  );
+}
 
 export const LoadMoreCard = memo(function LoadMoreCard(props: {
   loading: boolean;

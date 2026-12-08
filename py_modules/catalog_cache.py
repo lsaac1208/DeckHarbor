@@ -80,6 +80,8 @@ class CatalogCache:
 
     async def _refresh(self, key):
         entry = self.entries[key]
+        succeeded = False
+        items = None
         try:
             async with self.semaphore:
                 items = await self.fetcher(key)
@@ -98,13 +100,16 @@ class CatalogCache:
             await asyncio.to_thread(write)
             entry.update(items=items, updated_at=updated, error='')
             self.revision += 1
-            if self.on_update:
-                self.on_update(key, items)
+            succeeded = True
         except asyncio.CancelledError:
             raise
         except Exception as error:
             entry['error'] = str(error)[:250]
             LOG.warning('catalog refresh %s: %s', key, type(error).__name__)
+        finally:
+            self.tasks.pop(key, None)
+            if self.on_update:
+                self.on_update(key, items if succeeded else None)
 
     def status(self, key):
         entry = self.entries.get(key, {})
@@ -117,4 +122,5 @@ class CatalogCache:
         tasks = list(self.tasks.values())
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.wait(tasks, timeout=0.5)

@@ -12,15 +12,15 @@ import { SteamSpinner, Focusable, TextField } from "@decky/ui";
 import { toaster } from "@decky/api";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { getShelfGames, getPlatformGames, getCuratedShelf, listCatalog, playLaterList, playLaterRemove } from "./api";
-import { ShelfView } from "./library/ShelfView";
-import { GameCard, getLibraryFocusClassName } from "./library/GameCard";
+import { ShelfView, useNearViewport } from "./library/ShelfView";
+import { CoverFallback, GameCard, getLibraryFocusClassName } from "./library/GameCard";
 import { InstallOverlay } from "./library/InstallOverlay";
 import { EmulatorTab } from "./EmulatorTab";
 import type { EmulatorMode } from "./EmulatorTab";
 import { EmuPlatformGrid, EMU_PLATFORM_CSS } from "./EmuPlatformTab";
 import { CarouselBanner } from "./library/CarouselBanner";
 import type { CarouselBannerItem } from "./library/CarouselBanner";
-import { focusNavigableElement, focusNavigableElementWithRetry } from "./library/focus";
+import { focusNavigableElement, focusNavigableElementWithRetry, focusSearchField } from "./library/focus";
 import { LIBRARY_CSS, FOCUS_TRIGGER_CSS } from "./styles";
 import type { CatalogItem, DownloadTask, PlayLaterItem } from "./api";
 import { upsertDownload } from "./downloadStore";
@@ -103,7 +103,9 @@ export default function LibraryPage({ initialPlatform }: { initialPlatform?: Emu
 
   // 页面挂载时恢复进行中的下载轮询
   useEffect(() => {
-    getDownloadPoller().resumeAll();
+    const poller = getDownloadPoller();
+    void poller.resumeAll();
+    return () => { poller.stopIfIdle(); };
   }, []);
 
   // 模拟器模式返回普通模式的处理函数
@@ -359,17 +361,7 @@ function SearchPool({ onOpen, browse = false, initialSource = DEFAULT_SOURCE }: 
     );
   }, []);
 
-  const focusSearchInput = useCallback(() => {
-    return focusNavigableElementWithRetry(
-      () => searchInputRef.current?.querySelector("input, textarea") as HTMLElement | null,
-    );
-  }, []);
-
-  const focusDropdown = useCallback((ref: React.RefObject<HTMLDivElement | null>) => {
-    return focusNavigableElementWithRetry(
-      () => ref.current?.querySelector("button, [tabindex], .Focusable, [class*='Focusable']") as HTMLElement | null,
-    );
-  }, []);
+  const focusSearchInput = useCallback(() => focusSearchField(searchInputRef.current), []);
 
   const { gridRef, columns } = useCardColumns();
   const cardWidth = 133;
@@ -388,8 +380,7 @@ function SearchPool({ onOpen, browse = false, initialSource = DEFAULT_SOURCE }: 
     }
     if (btn === 9) { // UP
       if (idx >= columns) return focusResultCard(idx - columns);
-      // 第一行 UP → 平台筛选栏
-      return focusDropdown(dropdown1Ref);
+      return focusSearchInput();
     }
     if (btn === 10) { // DOWN
       const below = idx + columns;
@@ -397,7 +388,7 @@ function SearchPool({ onOpen, browse = false, initialSource = DEFAULT_SOURCE }: 
       return false;
     }
     return false;
-  }, [results, columns, focusResultCard, focusDropdown]);
+  }, [results, columns, focusResultCard, focusSearchInput]);
 
   return (
     <div style={{ minWidth: 0 }}>
@@ -472,7 +463,7 @@ function SearchPool({ onOpen, browse = false, initialSource = DEFAULT_SOURCE }: 
                 item={item}
                 gridIndex={i}
                 columns={columns}
-                priority={i < 10}
+                priority={i < 4}
                 onNavigate={onNavigateResults}
                 onOpen={onCardOpen}
                 cardRefs={searchCardRefs}
@@ -486,6 +477,18 @@ function SearchPool({ onOpen, browse = false, initialSource = DEFAULT_SOURCE }: 
   );
 }
 
+type HomeSlot =
+  | { key: string; title: string; kind: "local" }
+  | { key: string; title: string; kind: "public"; source: string }
+  | { key: string; title: string; kind: "emu"; platform: string };
+
+const HOME_SLOTS: HomeSlot[] = [
+  { key: "steam", title: "Steam 官方免费游戏", kind: "public", source: "Steam 官方" },
+  { key: "flathub", title: "Linux 免费游戏 · Flathub", kind: "public", source: "Flathub" },
+  { key: "discover", title: "发现游戏", kind: "local" },
+  ...EMU_SHELVES.map((shelf) => ({ key: shelf.id, title: shelf.title, kind: "emu" as const, platform: shelf.id })),
+];
+
 function HomeTab({ games, onOpen, initialFocus, onInitialFocused }: {
   games: CatalogItem[];
   onOpen: (item: CatalogItem, el: HTMLElement) => void;
@@ -493,20 +496,24 @@ function HomeTab({ games, onOpen, initialFocus, onInitialFocused }: {
   onInitialFocused: () => void;
 }) {
   const catalogRevision = useCatalogRevision();
-  const [publicShelves, setPublicShelves] = useState<{ title: string; items: CatalogItem[] }[]>([]);
-  const [emuShelves, setEmuShelves] = useState<{ platform: string; title: string; items: CatalogItem[] }[]>([]);
+  const [failedIds, setFailedIds] = useState<string[]>([]);
+  const [readyTick, setReadyTick] = useState(0);
   const shuffled = useMemo(() => [...games].sort(() => Math.random() - 0.5), [games]);
   const shelfRegistry = useRef<Map<number, ShelfRow>>(new Map());
-
-  const allShelves = useMemo(() => {
-    const rows = [...publicShelves, { title: "发现游戏", items: shuffled }, ...emuShelves];
-    const list = rows.map((row, id) => ({ id, title: row.title, items: row.items }));
-    return list;
-  }, [shuffled, emuShelves, publicShelves]);
+  const notifyRowReady = useCallback(() => {
+    setReadyTick((n) => n + 1);
+  }, []);
+  const reportFailure = useCallback((id: string, failed: boolean) => {
+    setFailedIds((prev) => {
+      const has = prev.includes(id);
+      if (failed === has) return prev;
+      return failed ? [...prev, id] : prev.filter((item) => item !== id);
+    });
+  }, []);
 
   const focusAt = useCallback((rowId: number, col: number) => {
     const row = shelfRegistry.current.get(rowId);
-    if (!row) return false;
+    if (!row || row.items.length === 0) return false;
     const safe = Math.max(0, Math.min(col, row.items.length - 1));
     const wrapper = row.cardRefs.get(safe);
     if (!wrapper) return false;
@@ -515,46 +522,54 @@ function HomeTab({ games, onOpen, initialFocus, onInitialFocused }: {
     );
   }, []);
 
-  // 首次加载自动聚焦第一行第一张卡片
   useEffect(() => {
     if (!initialFocus) return;
     const t = setTimeout(() => {
-      focusAt(0, 0);
-      onInitialFocused();
+      for (let id = 0; id < HOME_SLOTS.length; id++) {
+        if (focusAt(id, 0)) {
+          onInitialFocused();
+          return;
+        }
+      }
     }, 100);
     return () => clearTimeout(t);
-  }, [focusAt, initialFocus, onInitialFocused]);
+  }, [focusAt, initialFocus, onInitialFocused, readyTick]);
 
-  const makeOnNavigate = useCallback((rowId: number, count: number) => {
+  const neighborRow = useCallback((rowId: number, dir: number) => {
+    for (let id = rowId + dir; id >= 0 && id < HOME_SLOTS.length; id += dir) {
+      const row = shelfRegistry.current.get(id);
+      if (row && row.items.length > 0) return id;
+    }
+    return -1;
+  }, []);
+
+  const makeOnNavigate = useCallback((rowId: number) => {
     return (idx: number, btn: number) => {
-      if (btn === 11) { // LEFT: 行内左移，行首则跳到上一行末尾
+      const count = shelfRegistry.current.get(rowId)?.items.length ?? 0;
+      if (btn === 11) {
         if (idx > 0) return focusAt(rowId, idx - 1);
-        if (rowId > 0) {
-          const prevCount = shelfRegistry.current.get(rowId - 1)?.items.length ?? 0;
-          if (prevCount > 0) return focusAt(rowId - 1, prevCount - 1);
-        }
-        return false;
+        const prev = neighborRow(rowId, -1);
+        const prevCount = prev < 0 ? 0 : (shelfRegistry.current.get(prev)?.items.length ?? 0);
+        return prevCount > 0 && focusAt(prev, prevCount - 1);
       }
-      if (btn === 12) { // RIGHT: 行内右移，行尾则跳到下一行开头
+      if (btn === 12) {
         if (idx + 1 < count) return focusAt(rowId, idx + 1);
-        const nextRow = shelfRegistry.current.get(rowId + 1);
-        if (nextRow && nextRow.items.length > 0) return focusAt(rowId + 1, 0);
-        return false;
+        const next = neighborRow(rowId, 1);
+        return next >= 0 && focusAt(next, 0);
       }
-      if (btn === 9) { // UP
-        if (rowId === 0) return false;
-        const targetItems = shelfRegistry.current.get(rowId - 1)?.items.length ?? 0;
-        if (targetItems === 0) return false;
-        return focusAt(rowId - 1, Math.min(idx, targetItems - 1));
+      if (btn === 9) {
+        const prev = neighborRow(rowId, -1);
+        const prevCount = prev < 0 ? 0 : (shelfRegistry.current.get(prev)?.items.length ?? 0);
+        return prevCount > 0 && focusAt(prev, Math.min(idx, prevCount - 1));
       }
-      if (btn === 10) { // DOWN
-        const target = shelfRegistry.current.get(rowId + 1);
-        if (!target || target.items.length === 0) return false;
-        return focusAt(rowId + 1, Math.min(idx, target.items.length - 1));
+      if (btn === 10) {
+        const next = neighborRow(rowId, 1);
+        const nextCount = next < 0 ? 0 : (shelfRegistry.current.get(next)?.items.length ?? 0);
+        return nextCount > 0 && focusAt(next, Math.min(idx, nextCount - 1));
       }
       return false;
     };
-  }, [focusAt]);
+  }, [focusAt, neighborRow]);
 
   const makeOnCardOpen = useCallback((rowId: number) => {
     return (item: CatalogItem) => {
@@ -566,70 +581,126 @@ function HomeTab({ games, onOpen, initialFocus, onInitialFocused }: {
     };
   }, [onOpen]);
 
-  useEffect(() => {
-    let active = true;
-    const sources = [{ source: "Steam 官方", title: "Steam 官方免费游戏" }, { source: "Flathub", title: "Linux 免费游戏 · Flathub" }];
-    void Promise.all(sources.map(async row => {
-      try {
-        const result = await listCatalog({ source: row.source, page: 1, page_size: 12 });
-        return { title: row.title, items: result.data?.items || [] };
-      } catch { return { title: row.title, items: [] }; }
-    })).then(rows => { if (active) setPublicShelves(rows.filter(row => row.items.length)); });
-    return () => { active = false; };
-  }, [catalogRevision]);
-
-  useEffect(() => {
-    let alive = true;
-    const results: typeof emuShelves = [];
-    const fetchBatch = async (batch: typeof EMU_SHELVES) => {
-      await Promise.all(batch.map(async ({ id, title }) => {
-        try {
-          const r = await getCuratedShelf({ platform: id, limit: 20 });
-          if (r?.status === "success" && r.data?.games?.length && alive) {
-            results.push({ platform: id, title, items: r.data.games as CatalogItem[] });
-            setEmuShelves([...results].sort((a, b) => EMU_SHELVES.findIndex(p => p.id === a.platform) - EMU_SHELVES.findIndex(p => p.id === b.platform)));
-          }
-        } catch {}
-      }));
-    };
-    (async () => {
-      await fetchBatch(EMU_SHELVES);
-    })();
-    return () => { alive = false; };
-  }, [catalogRevision]);
-
   return (
     <div style={{ paddingBottom: 40 }}>
-
-      {allShelves.map(shelf => (
-        <HomeShelfRow
-          key={shelf.id} rowId={shelf.id} title={shelf.title} items={shelf.items}
+      {failedIds.length > 0 && (
+        <div className="nfd-shelf-degraded" role="status">部分目录源暂不可用，当前显示本地缓存目录</div>
+      )}
+      {HOME_SLOTS.map((slot, index) => (
+        <DeferredHomeShelf
+          key={slot.key}
+          slot={slot}
+          rowId={index}
+          priorityCount={index < 2 ? 4 : 0}
+          localItems={slot.kind === "local" ? shuffled : undefined}
+          catalogRevision={catalogRevision}
           registry={shelfRegistry}
-          onNavigate={makeOnNavigate(shelf.id, shelf.items.length)}
-          onCardOpen={makeOnCardOpen(shelf.id)}
+          onNavigate={makeOnNavigate(index)}
+          onCardOpen={makeOnCardOpen(index)}
+          onFailure={reportFailure}
+          onRowReady={notifyRowReady}
         />
       ))}
     </div>
   );
 }
 
-/* ── 单个书架行（注册到全局 registry） ── */
-function HomeShelfRow({ rowId, title, items, registry, onNavigate, onCardOpen }: {
-  rowId: number; title: string; items: CatalogItem[];
+function DeferredHomeShelf({ slot, rowId, priorityCount, localItems, catalogRevision, registry, onNavigate, onCardOpen, onFailure, onRowReady }: {
+  slot: HomeSlot;
+  rowId: number;
+  priorityCount: number;
+  localItems?: CatalogItem[];
+  catalogRevision: number;
   registry: React.MutableRefObject<Map<number, ShelfRow>>;
   onNavigate: (idx: number, btn: number) => boolean;
   onCardOpen: (item: CatalogItem) => void;
+  onFailure: (id: string, failed: boolean) => void;
+  onRowReady: () => void;
+}) {
+  const { ref, near } = useNearViewport("300px");
+  const [items, setItems] = useState<CatalogItem[]>([]);
+  const [failed, setFailed] = useState(false);
+  const remote = slot.kind !== "local";
+
+  useEffect(() => {
+    if (slot.kind !== "local") return;
+    setItems(localItems || []);
+    setFailed(false);
+  }, [slot.kind, localItems]);
+
+  useEffect(() => {
+    if (!remote || !near) return;
+    let alive = true;
+    (async () => {
+      try {
+        if (slot.kind === "public") {
+          const result = await listCatalog({ source: slot.source, page: 1, page_size: 12 });
+          if (!alive) return;
+          if (result?.status !== "success") throw new Error(result?.message || "目录源不可用");
+          setItems(result.data?.items || []);
+        } else if (slot.kind === "emu") {
+          const result = await getCuratedShelf({ platform: slot.platform, limit: 20 });
+          if (!alive) return;
+          if (result?.status !== "success") throw new Error(result?.message || "目录源不可用");
+          setItems((result.data?.games || []) as CatalogItem[]);
+        }
+        if (alive) setFailed(false);
+      } catch {
+        if (!alive) return;
+        setItems([]);
+        setFailed(true);
+      }
+    })();
+    return () => { alive = false; };
+  }, [remote, near, slot, catalogRevision]);
+
+  useEffect(() => { onFailure(slot.key, failed); }, [failed, slot.key, onFailure]);
+
+  const showCards = items.length > 0 && !failed && (!remote || near);
+  return (
+    <div ref={ref} style={{ minHeight: showCards ? undefined : 220 }}>
+      {showCards ? (
+        <HomeShelfRow
+          rowId={rowId}
+          title={slot.title}
+          items={items}
+          priorityCount={priorityCount}
+          deferImages={slot.kind === "local"}
+          registry={registry}
+          onNavigate={onNavigate}
+          onCardOpen={onCardOpen}
+          onRowReady={onRowReady}
+        />
+      ) : (
+        <div style={{ padding: "12px 16px" }}>
+          <h3 style={{ fontSize: 16, fontWeight: 700, color: "#f4f8fc", margin: 0 }}>{slot.title}</h3>
+          {failed && <div className="nfd-muted" style={{ paddingTop: 6 }}>此目录源暂不可用</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ── 单个书架行（注册到全局 registry） ── */
+function HomeShelfRow({ rowId, title, items, registry, onNavigate, onCardOpen, priorityCount, deferImages, onRowReady }: {
+  rowId: number; title: string; items: CatalogItem[];
+  priorityCount: number;
+  deferImages: boolean;
+  registry: React.MutableRefObject<Map<number, ShelfRow>>;
+  onNavigate: (idx: number, btn: number) => boolean;
+  onCardOpen: (item: CatalogItem) => void;
+  onRowReady?: () => void;
 }) {
   const cardRefs = useRef<Map<number, HTMLDivElement>>(new Map());
 
-  // 注册/更新到全局 registry
   useEffect(() => {
     registry.current.set(rowId, { title, items, cardRefs: cardRefs.current });
+    if (items.length > 0) onRowReady?.();
     return () => { registry.current.delete(rowId); };
-  }, [rowId, title, items, registry]);
+  }, [rowId, title, items, registry, onRowReady]);
 
   return (
-    <ShelfView title={title} items={items}
+    <ShelfView title={title} items={items} priorityCount={priorityCount} deferImages={deferImages}
       cardRefs={cardRefs} onNavigate={onNavigate} onOpen={onCardOpen} />
   );
 }
@@ -766,7 +837,7 @@ function GridTab({ games, hasMore, loadingMore, onLoadMore, onOpen, autoFocusFir
     }}>
       {games.map((item, i) => (
         <GameCard key={item.game_id || i} item={item} gridIndex={i}
-          columns={GRID_COLS} priority={i < 20}
+          columns={GRID_COLS} priority={i < 4}
           onNavigate={onNavigate} onOpen={onCardOpen} cardRefs={cardRefs}
           onFocusIndex={handleCardFocus} />
       ))}
@@ -778,6 +849,7 @@ function GridTab({ games, hasMore, loadingMore, onLoadMore, onOpen, autoFocusFir
         >
           <Focusable
             className="freedeck-library-grid-card-button"
+            focusClassName={getLibraryFocusClassName() || undefined}
             onOKButton={loadingMore ? undefined : handleLoadMore}
             onOKActionDescription={loadingMore ? undefined : "加载更多"}
             onGamepadDirection={(e: CustomEvent) => {
@@ -927,7 +999,7 @@ function PlayLaterTab({ onOpen }: { onOpen: (item: CatalogItem, el: HTMLElement)
     }}>
       {items.map((item, i) => (
         <PlayLaterCard key={item.play_later_id || item.game_id || i}
-          item={item} gridIndex={i} columns={GRID_COLS} priority={i < 20}
+          item={item} gridIndex={i} columns={GRID_COLS} priority={i < 4}
           onNavigate={onNavigate} onOpen={onCardOpen} cardRefs={cardRefs}
           removing={removingId === item.play_later_id}
           onRemove={() => handleRemove(item)} />
@@ -958,18 +1030,9 @@ function PlayLaterCard(props: {
   const title = item.title_zh || item.title || "";
   const subtitle = title !== item.title_en && item.title_en ? item.title_en : "";
   const size = item.size_text || "";
-  const preloadedRef = useRef(false);
   const onFocus = useCallback(() => {
     setSideLeft(gridIndex % columns === columns - 1);
-    if (!preloadedRef.current && cover) {
-      preloadedRef.current = true;
-      const link = document.createElement("link");
-      link.rel = "preload";
-      link.as = "image";
-      link.href = cover;
-      document.head.appendChild(link);
-    }
-  }, [columns, gridIndex, cover]);
+  }, [columns, gridIndex]);
 
   useEffect(() => {
     if (rootRef.current) cardRefs.current.set(gridIndex, rootRef.current);
@@ -1022,7 +1085,9 @@ function PlayLaterCard(props: {
                 referrerPolicy="no-referrer"
                 onError={() => setImgErr(true)}
               />
-            ) : null}
+            ) : (
+              <CoverFallback title={title} />
+            )}
           </div>
 
           {/* 侧边信息 */}

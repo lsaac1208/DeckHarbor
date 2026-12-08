@@ -14,11 +14,29 @@ missing = [name for name in required if not (root / name).is_file()]
 if missing:
     raise SystemExit('Missing runtime files: ' + ', '.join(missing) + '. See docs/DEVELOPMENT.md')
 output = Path(sys.argv[1]) if len(sys.argv) > 1 else root.parent / f"{plugin_name}.v.{version}.zip"
-entries = [root / name for name in ('main.py', 'plugin.json', 'package.json', 'CHANGELOG-0.3.1.md', 'CHANGELOG-0.4.0.md', 'CHANGELOG-0.4.1.md', 'CHANGELOG-0.4.2.md', 'CHANGELOG-0.4.3.md', 'CHANGELOG-0.4.4.md', 'CHANGELOG-0.4.5.md', 'CHANGELOG-0.4.6.md', 'README.md', 'docs/catalog-sources.md')]
+entries = [root / name for name in ('main.py', 'plugin.json', 'package.json', 'README.md', 'docs/catalog-sources.md')]
+entries.extend(sorted(root.glob('CHANGELOG-*.md')))
 entries.extend(root / name for name in ('LICENSE.md', 'THIRD_PARTY_NOTICES.md', 'docs/INSTALL.md', 'docs/DEVELOPMENT.md'))
+manifest_json = root / 'defaults' / 'ludusavi_manifest.json'
+skip_ludusavi_yaml = False
+if manifest_json.is_file():
+    try:
+        parsed_manifest = json.loads(manifest_json.read_text(encoding='utf-8'))
+        skip_ludusavi_yaml = isinstance(parsed_manifest, dict) and len(parsed_manifest) > 0
+    except (OSError, ValueError):
+        skip_ludusavi_yaml = False
+icon_dir = root / 'dist' / 'emulator_icons'
+skip_emulator_assets = icon_dir.is_dir() and any(path.is_file() for path in icon_dir.rglob('*'))
 for directory in ('dist', 'defaults', 'py_modules'):
-    entries.extend(p for p in (root / directory).rglob('*') if p.is_file()
-                   and '__pycache__' not in p.parts and p.suffix not in ('.pyc', '.pyo', '.map'))
+    for path in (root / directory).rglob('*'):
+        if not path.is_file() or '__pycache__' in path.parts or path.suffix in ('.pyc', '.pyo', '.map'):
+            continue
+        relative = path.relative_to(root).as_posix()
+        if skip_ludusavi_yaml and relative == 'defaults/ludusavi_manifest.yaml':
+            continue
+        if skip_emulator_assets and relative.startswith('defaults/emulator_assets/'):
+            continue
+        entries.append(path)
 with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
     for p in sorted(entries):
         relative = p.relative_to(root)

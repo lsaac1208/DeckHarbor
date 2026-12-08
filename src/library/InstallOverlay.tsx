@@ -416,8 +416,7 @@ function CloudInstallOverlay({ game, sourceRect, onClose, onStartDownload }: Ins
             )}
           </div>
         </div>
-        <div className="nf-install-backdrop"
-          style={effectiveCover ? { backgroundImage: `url(${effectiveCover})` } : undefined} />
+        <div className="nf-install-backdrop" />
       </div>
 
       {/* 右侧面板 */}
@@ -583,11 +582,11 @@ function formatSpeed(bytesPerSec: number): string {
 }
 
 const OVERLAY_CSS = `
-.nf-overlay-on{background:rgba(0,0,0,0.68)!important;backdrop-filter:blur(16px)}
+.nf-overlay-on{background:rgba(8,12,18,0.72)!important}
 .nf-install-card-inner{position:relative;width:100%;height:100%;overflow:hidden;z-index:1}
 .nf-install-card-cover{width:100%;height:100%}
 .nf-install-cover-fb{width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:48px;color:rgba(255,255,255,0.1);background:rgba(255,255,255,0.03)}
-.nf-install-backdrop{position:absolute;inset:-14px;background-position:center;background-repeat:no-repeat;background-size:cover;filter:blur(64px) saturate(1.5) brightness(1.2);opacity:0.65;z-index:0;border-radius:0}
+.nf-install-backdrop{position:absolute;inset:-14px;z-index:0;border-radius:0;background:radial-gradient(90% 70% at 30% 40%, rgba(90,150,190,.28), transparent 70%), linear-gradient(160deg, #1a2c3d 0%, #0e141b 72%)}
 .nf-install-title{font-size:24px;font-weight:700;color:#f4f8fc;margin:0 0 2px;letter-spacing:0.01em;line-height:1.25;max-height:60px;overflow:hidden}
 .nf-install-title-en{font-size:13px;color:#8b929a;margin-bottom:12px;line-height:1.3}
 .nf-install-tags{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px}
