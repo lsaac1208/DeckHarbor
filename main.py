@@ -1193,6 +1193,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 self._server = LocalServer(port=20065)
                 self._http_routes = TianyiHttpRoutes(
                     self._qr, store=self._store, oauth_state=self._baidu_oauth_state,
+                    sgdb_key_getter=self._sgdb_api_key,
                 )
                 self._http_routes.setup(self._server.app())
                 await self._server.start()
@@ -1567,12 +1568,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
 
     def _enrich_one(self, g: dict) -> dict:
         """补全单条记录。"""
-        from urllib.parse import quote
-        cover = str(g.get("cover_url", "")).strip()
-        if cover and (cover.startswith("http://") or cover.startswith("https://")):
-            cover = f"http://127.0.0.1:20065/proxy/cover?url={quote(cover, safe='')}"
-        elif cover and not cover.startswith("data"):
-            cover = ""
+        cover = self._catalog_item_cover(g)
         enriched = {
             "game_id": str(g.get("game_id", "")),
             "title": str(g.get("title", "")),
@@ -1607,15 +1603,68 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         """补全下载所需字段。支持分组后的 variants 嵌套。"""
         return [self._enrich_one(g) for g in games]
 
-    def _proxy_cover_url(self, url) -> str:
-        """封面 URL 转本地代理（与 _enrich_one 一致），避 SteamUI CSP 拦远程图。"""
-        from urllib.parse import quote
-        url = str(url or "").strip()
-        if url.startswith("http://") or url.startswith("https://"):
-            return f"http://127.0.0.1:20065/proxy/cover?url={quote(url, safe='')}"
-        if url.startswith("data:"):
+    def _catalog_item_cover(self, item) -> str:
+        item = item or {}
+        return self._proxy_cover_url(
+            item.get("cover_url", ""),
+            title=str(item.get("title") or item.get("title_zh") or ""),
+            title_en=str(item.get("title_en") or ""),
+            platform=str(item.get("platform") or ""),
+            appid=_try_int(item.get("steam_appid") or 0),
+        )
+
+    def _proxy_cover_url(self, url, *, title="", title_en="", platform="", appid=0) -> str:
+        """封面 URL 转本地代理，并带上标题以便死链和空封面自动补图。"""
+        from urllib.parse import parse_qs, quote, urlsplit
+
+        def clean(value) -> str:
+            return str(value or "").strip()
+
+        url = clean(url)
+        title = clean(title)
+        title_en = clean(title_en)
+        platform = clean(platform)
+        try:
+            appid_int = int(appid or 0)
+        except (TypeError, ValueError):
+            appid_int = 0
+        if appid_int < 1 or appid_int > 4294967295:
+            appid_int = 0
+
+        if url.startswith("http://127.0.0.1:20065/emulator_icons/") or url.startswith("http://127.0.0.1:20065/proxy/steam_grid/"):
             return url
-        return ""
+        if url.startswith("http://127.0.0.1:20065/proxy/cover?"):
+            query = parse_qs(urlsplit(url).query)
+            url = clean((query.get("url") or [""])[0])
+            title = title or clean((query.get("title") or [""])[0])
+            title_en = title_en or clean((query.get("title_en") or [""])[0])
+            platform = platform or clean((query.get("platform") or [""])[0])
+            if not appid_int:
+                try:
+                    appid_int = int(clean((query.get("appid") or ["0"])[0]) or 0)
+                except ValueError:
+                    appid_int = 0
+                if appid_int < 1 or appid_int > 4294967295:
+                    appid_int = 0
+        if url.startswith("data:image/svg+xml") and (title or title_en):
+            url = ""
+        elif url.startswith("data:"):
+            return url
+
+        params = []
+        if url.startswith("http://") or url.startswith("https://"):
+            params.append("url=" + quote(url, safe=""))
+        if title:
+            params.append("title=" + quote(title, safe=""))
+        if title_en:
+            params.append("title_en=" + quote(title_en, safe=""))
+        if platform:
+            params.append("platform=" + quote(platform, safe=""))
+        if appid_int:
+            params.append(f"appid={appid_int}")
+        if not params:
+            return ""
+        return "http://127.0.0.1:20065/proxy/cover?" + "&".join(params)
 
     async def _init_downloads(self):
         """Start Python aria2 and keep the native extraction engine available."""
@@ -1760,7 +1809,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 cover_url = ""
                 for item in self._catalog_items:
                     if str(item.get("game_id", "")) == game_id:
-                        cover_url = self._proxy_cover_url(item.get("cover_url", ""))
+                        cover_url = self._catalog_item_cover(item)
                         break
 
                 task = {
@@ -1908,7 +1957,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 cover_url = ""
                 for item in self._catalog_items:
                     if str(item.get("game_id", "")) == game_id:
-                        cover_url = self._proxy_cover_url(item.get("cover_url", ""))
+                        cover_url = self._catalog_item_cover(item)
                         break
 
                 task_id = uuid.uuid4().hex[:12]
@@ -1952,7 +2001,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 cover_url = ""
                 for item in self._catalog_items:
                     if str(item.get("game_id", "")) == game_id:
-                        cover_url = self._proxy_cover_url(item.get("cover_url", ""))
+                        cover_url = self._catalog_item_cover(item)
                         break
 
                 task = {
@@ -2971,6 +3020,17 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         except Exception as e:
             decky.logger.warning("post-install restore failed appid=%s: %s", appid, e)
 
+    def _sgdb_api_key(self) -> str:
+        env = os.environ.get("DECKHARBOR_SGDB_API_KEY", "").strip()
+        if env:
+            return env
+        if SGDB_API_KEY:
+            return SGDB_API_KEY
+        try:
+            return str(self._load_settings_dict().get("sgdb_api_key") or "").strip()
+        except Exception:
+            return ""
+
     async def _sgdb_key(self):
         if SGDB_API_KEY:
             return SGDB_API_KEY
@@ -3474,6 +3534,19 @@ class Plugin(LibraryFeatures, CatalogFeatures):
 
     # ── 已安装游戏 ──────
 
+    async def library_dashboard(self):
+        from library_state import decorate_library_cover
+
+        result = await super().library_dashboard()
+        if not isinstance(result, dict) or result.get("status") != "success":
+            return result
+        data = result.get("data") or {}
+        games = data.get("games") or []
+        home = os.environ.get("DECKY_USER_HOME", os.path.expanduser("~"))
+        data["games"] = [decorate_library_cover(game, self._proxy_cover_url, home=home) for game in games]
+        result["data"] = data
+        return result
+
     async def list_installed_games(self):
         """返回已安装游戏列表（首次调用时从 shortcuts.vdf 迁移）。"""
         from installed_games import handle_list_installed_games
@@ -3681,6 +3754,28 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         from self_updater import apply_update
 
         return await self._toolbox_thread(apply_update, _plugin_dir, payload or {})
+
+    async def toolbox_repair_covers(self, payload=None):
+        """补全已安装游戏的封面，并把 Steam 网格图写回本机 grid 目录。"""
+        from pathlib import Path
+
+        from cover_resolver import CoverResolver
+        from tianyi_http import _validate_cover_url
+
+        try:
+            force = bool((payload or {}).get("force")) if isinstance(payload, dict) else False
+            home = os.environ.get("DECKY_USER_HOME", os.path.expanduser("~"))
+            resolver = CoverResolver(Path(_state_dir()), sgdb_key_getter=self._sgdb_api_key, home=Path(home))
+
+            async def fetch_cover(url: str):
+                routes = self._http_routes
+                if routes is None:
+                    raise RuntimeError("封面服务未就绪")
+                return await routes._fetch_cover(_validate_cover_url(url))
+
+            return _ok(await resolver.repair_installed_covers(fetch_cover, home=home, force=force))
+        except Exception as exc:
+            return _err(str(exc))
 
     # ── 模拟器管理 ──────
 

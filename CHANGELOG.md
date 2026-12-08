@@ -1,5 +1,7 @@
 # 变更记录
 
+- [0.5.1 · 全平台免 Key 智能封面补全引擎与已安装游戏一键补图](CHANGELOG-0.5.1.md)
+
 - [0.5.0 · 掌机管家（Toolbox）、双语国际化与 Steam Deck OLED 旗舰升级](CHANGELOG-0.5.0.md)
 
 - [0.4.7 · 性能、安全与稳定性系统重构](CHANGELOG-0.4.7.md)

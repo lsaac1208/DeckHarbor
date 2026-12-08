@@ -31,20 +31,26 @@ from aiohttp import web
 from yarl import URL
 
 from cloud._utils import steamos_ssl_context
+from cover_resolver import CoverResolver, find_steam_grid_file, rewrite_legacy_cover_urls
 
 _LOGGER = logging.getLogger("NewFreedeck")
 _COVER_MAX_BYTES = 5 * 1024 * 1024
-_COVER_DISK_MAX_BYTES = 150 * 1024 * 1024
+_COVER_DISK_MAX_BYTES = 300 * 1024 * 1024
 _COVER_FAILURE_TTL = 60
+_STEAM_GRID_APPID = re.compile(r"^[1-9][0-9]{0,9}$")
 _COVER_HOSTS = {
     "panyiwei.xyz", "thumbnails.libretro.com", "shared.akamai.steamstatic.com",
     "cdn.akamai.steamstatic.com", "steamcdn-a.akamaihd.net", "shared.fastly.steamstatic.com",
     "dl.flathub.org", "cdn2.steamgriddb.com", "images.igdb.com", "raw.githubusercontent.com",
     "cloud.189.cn",
+    "switch.cdn.fortheusers.org", "cdn.jsdelivr.net", "shared.st.dl.eccdnx.com",
+    "media.st.dl.eccdnx.com", "img-eshop.cdn.nintendo.net", "cdn.cloudflare.steamstatic.com",
 }
 _COVER_SUFFIXES = (
     ".steamstatic.com", ".steamusercontent.com", ".akamaihd.net", ".libretro.com",
     ".flathub.org", ".steamgriddb.com", ".igdb.com", ".panyiwei.xyz",
+    ".fortheusers.org", ".jsdelivr.net", ".eccdnx.com", ".nintendo.net", ".nintendo.com",
+    ".githubusercontent.com",
 )
 
 
@@ -74,6 +80,13 @@ _STEAM302_PROXY_HOSTS = {
     "steamcdn-a.akamaihd.net",
     "shared.fastly.steamstatic.com",
     "raw.githubusercontent.com",
+    "api.github.com",
+    "store.steampowered.com",
+    "www.steamgriddb.com",
+    "cdn2.steamgriddb.com",
+    "shared.st.dl.eccdnx.com",
+    "media.st.dl.eccdnx.com",
+    "cdn.cloudflare.steamstatic.com",
 }
 _STEAM302_PROXY_SUFFIXES = (
     ".steamstatic.com",
@@ -119,6 +132,22 @@ class _CoverResolver(aiohttp.abc.AbstractResolver):
 
     async def close(self):
         await self._resolver.close()
+
+
+def _read_grid_image(path: Path) -> tuple[bytes, str] | None:
+    try:
+        if not path.is_file():
+            return None
+        if path.is_symlink():
+            path.resolve().relative_to(path.parent.resolve())
+        with path.open("rb") as handle:
+            data = handle.read(_COVER_MAX_BYTES + 1)
+    except (OSError, ValueError):
+        return None
+    mime = _image_mime(data)
+    if len(data) > _COVER_MAX_BYTES or mime is None:
+        return None
+    return data, mime
 
 
 def _image_mime(data: bytes) -> str | None:
@@ -255,10 +284,12 @@ class TianyiHttpRoutes:
     绑定到 aiohttp Application 上。
     """
 
-    def __init__(self, qr_login_manager: Any, *, store=None, oauth_state=None):
+    def __init__(self, qr_login_manager: Any, *, store=None, oauth_state=None, sgdb_key_getter=None):
         self._qr = qr_login_manager
         self._store = store if store is not None else getattr(qr_login_manager, "_store", None)
         self._oauth_state = oauth_state if oauth_state is not None else BaiduOAuthState()
+        self._sgdb_key_getter = sgdb_key_getter
+        self._game_cover_resolver: CoverResolver | None = None
         self._cover_session: aiohttp.ClientSession | None = None
         self._cover_resolver: _CoverResolver | None = None
         self._cover_cache = CoverCache()
@@ -319,6 +350,7 @@ class TianyiHttpRoutes:
         app.router.add_post("/api/tianyi/login/qr/stop", self._handle_qr_stop)
         app.router.add_get("/api/tianyi/login/qr/image", self._handle_qr_image)
         app.router.add_get("/proxy/cover", self._handle_cover_proxy)
+        app.router.add_get("/proxy/steam_grid/{appid}", self._handle_steam_grid)
         app.router.add_get("/emulator_icons/{name}", self._handle_emulator_icon)
         app.router.add_get("/baidu/oauth/callback", self._handle_baidu_oauth_callback)
         _LOGGER.info("Tianyi HTTP routes registered")
@@ -421,15 +453,62 @@ class TianyiHttpRoutes:
 
     # ── 封面代理 ──────────────────────────
 
+    def _game_cover_engine(self) -> CoverResolver:
+        if self._game_cover_resolver is None:
+            home = Path(os.environ.get("DECKY_USER_HOME", os.path.expanduser("~")))
+            self._game_cover_resolver = CoverResolver(
+                home / ".local" / "share" / "NewFreedeck",
+                sgdb_key_getter=self._sgdb_key_getter,
+                home=home,
+            )
+        return self._game_cover_resolver
+
+    async def _handle_steam_grid(self, request: web.Request) -> web.Response:
+        appid = str(request.match_info.get("appid", ""))
+        if not _STEAM_GRID_APPID.fullmatch(appid):
+            return web.Response(text="bad appid", status=400)
+        path = find_steam_grid_file(appid)
+        if path is None:
+            return web.Response(text="not found", status=404)
+        cached = _read_grid_image(path)
+        if cached is None:
+            return web.Response(text="not found", status=404)
+        body, mime = cached
+        return web.Response(body=body, content_type=mime, headers={"Cache-Control": "public, max-age=3600"})
+
     async def _handle_cover_proxy(self, request: web.Request) -> web.Response:
-        try:
-            url = _validate_cover_url(request.query.get("url", ""))
-        except ValueError:
+        raw_url = str(request.query.get("url") or "").strip()
+        title = str(request.query.get("title") or "").strip()
+        title_en = str(request.query.get("title_en") or "").strip()
+        platform = str(request.query.get("platform") or "").strip()
+        appid = str(request.query.get("appid") or "").strip()
+
+        validated = None
+        if raw_url:
+            try:
+                validated = _validate_cover_url(raw_url)
+            except ValueError:
+                return web.Response(text="bad url", status=400)
+        elif not title and not title_en and not appid:
             return web.Response(text="bad url", status=400)
 
         if self._closed:
             return web.Response(text="cover proxy stopped", status=503)
 
+        if _STEAM_GRID_APPID.fullmatch(appid):
+            found = find_steam_grid_file(appid)
+            grid = _read_grid_image(found) if found is not None else None
+            if grid is not None:
+                body, mime = grid
+                return web.Response(body=body, content_type=mime, headers={"Cache-Control": "public, max-age=3600"})
+
+        if validated is not None and not title and not title_en:
+            return await self._serve_direct_cover(validated)
+        if validated is None and not title and not title_en:
+            return web.Response(text="not found", status=404)
+        return await self._serve_resolved_cover(validated, title, title_en, platform)
+
+    async def _serve_direct_cover(self, url: URL) -> web.Response:
         key = str(url)
         cached = self._cover_cache.get(key)
         if cached is None:
@@ -444,8 +523,103 @@ class TianyiHttpRoutes:
 
         if cached is None:
             return web.Response(text="cover unavailable", status=502)
+        return self._cover_response(cached)
+
+    async def _serve_resolved_cover(self, url: URL | None, title: str, title_en: str, platform: str) -> web.Response:
+        key = str(url) if url is not None else ""
+        if key:
+            cached = self._cover_cache.get(key)
+            if cached is None:
+                cached = await self._read_disk_cover(key)
+            if cached is not None:
+                return self._cover_response(cached)
+            if url is not None and self._cover_negative.get(key, 0) <= time.monotonic():
+                cached = await self._load_cover(url)
+                if cached is not None:
+                    return self._cover_response(cached)
+        resolve_key = f"resolve:{platform}:{title}:{title_en}"
+        cached = self._cover_cache.get(resolve_key)
+        if cached is None:
+            cached = await self._read_disk_cover(resolve_key)
+        if cached is not None:
+            if key:
+                await self._remember_cover(key, cached)
+            return self._cover_response(cached)
+
+        task = self._cover_inflight.get(resolve_key)
+        if task is None:
+            task = asyncio.create_task(self._resolve_cover_image(key, resolve_key, title, title_en, platform))
+            self._cover_inflight[resolve_key] = task
+            task.add_done_callback(lambda _task, name=resolve_key: self._cover_inflight.pop(name, None))
+        cached = await asyncio.shield(task)
+        if cached is None:
+            return web.Response(text="cover unavailable", status=502)
+        return self._cover_response(cached)
+
+    async def _resolve_cover_image(self, key: str, resolve_key: str, title: str, title_en: str, platform: str):
+        await self._ensure_cover_session()
+        try:
+            urls = await self._game_cover_engine().resolve_urls(
+                self._cover_session, title=title, title_en=title_en, platform=platform,
+            )
+        except Exception as exc:
+            _LOGGER.debug("cover resolve failed: %s", exc)
+            return None
+        fetched = await self._fetch_candidate_urls(urls)
+        if fetched is None:
+            return None
+        await self._remember_cover(resolve_key, fetched)
+        if key:
+            await self._remember_cover(key, fetched)
+        return fetched
+
+    def _cover_response(self, cached: tuple[bytes, str]) -> web.Response:
         body, mime = cached
         return web.Response(body=body, content_type=mime, headers={"Cache-Control": "public, max-age=86400"})
+
+    async def _read_disk_cover(self, key: str) -> tuple[bytes, str] | None:
+        path = self._cover_disk_path(key)
+        try:
+            if not self._cover_disk_pruned:
+                async with self._cover_disk_lock:
+                    if not self._cover_disk_pruned:
+                        await asyncio.to_thread(_prune_cover_disk, path.parent.parent)
+                        self._cover_disk_pruned = True
+        except OSError:
+            pass
+        cached = await asyncio.to_thread(_read_cover_disk, path)
+        if cached is not None:
+            self._cover_cache.set(key, *cached)
+        return cached
+
+    async def _remember_cover(self, key: str, cached: tuple[bytes, str]) -> None:
+        self._cover_cache.set(key, *cached)
+        path = self._cover_disk_path(key)
+        try:
+            async with self._cover_disk_lock:
+                await asyncio.to_thread(self._store_cover_disk, path, cached[0])
+        except OSError:
+            pass
+
+    async def _fetch_candidate_urls(self, urls: list[str]) -> tuple[bytes, str] | None:
+        last_error: Exception | None = None
+        for raw in urls:
+            try:
+                target = _validate_cover_url(raw)
+            except ValueError:
+                continue
+            host = target.raw_host or ""
+            _failures, retry_at = self._cover_host_failures.get(host, (0, 0.0))
+            if retry_at > time.monotonic():
+                continue
+            try:
+                return await asyncio.wait_for(self._fetch_cover(target), timeout=10)
+            except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as error:
+                last_error = error
+                continue
+        if last_error is not None:
+            _LOGGER.debug("Cover candidates failed: %s", last_error)
+        return None
 
     async def _load_cover(self, url: URL) -> tuple[bytes, str] | None:
         key = str(url)
@@ -464,14 +638,13 @@ class TianyiHttpRoutes:
             self._cover_cache.set(key, *cached)
             return cached
 
-        try:
-            cached = await asyncio.wait_for(self._fetch_cover(url), timeout=10)
-        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as error:
+        cached = await self._fetch_candidate_urls(rewrite_legacy_cover_urls(key))
+        if cached is None:
             self._cover_negative[key] = time.monotonic() + _COVER_FAILURE_TTL
             self._cover_negative.move_to_end(key)
             if len(self._cover_negative) > 1024:
                 self._cover_negative.popitem(last=False)
-            _LOGGER.debug("Cover fetch failed for %s: %s", url.host, error)
+            _LOGGER.debug("Cover fetch failed for %s", url.host)
             return None
 
         self._cover_cache.set(key, *cached)

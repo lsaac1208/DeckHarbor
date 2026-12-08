@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   toolboxApplyDiscoveredEmulator, toolboxApplyUpdate, toolboxCheckUpdate, toolboxDiscoverEmulators,
   toolboxSaveSnapshotCreate, toolboxSaveSnapshotDelete, toolboxSaveSnapshotList, toolboxSaveSnapshotRestore,
-  toolboxScanRoms, toolboxStorageClean, toolboxStorageOverview,
+  toolboxRepairCovers, toolboxScanRoms, toolboxStorageClean, toolboxStorageOverview,
 } from "./api";
 import type { DiscoveredEmulator, DiscoveredRom, SaveSnapshotGame, StorageOverview, ToolboxUpdate } from "./api";
 import { useI18n } from "./i18n";
@@ -70,6 +70,19 @@ function StorageTab() {
       toaster.toast({ title: t("toolbox.title"), body: e instanceof Error ? e.message : t("toolbox.loadFailed") });
     } finally { setBusy(""); }
   };
+  const repairCovers = async () => {
+    if (busy) return;
+    setBusy("covers");
+    try {
+      const result = requireData(await toolboxRepairCovers({}));
+      toaster.toast({
+        title: t("toolbox.title"),
+        body: t("library.repairCoversDone", { repaired: result.repaired, ok: result.already_ok, failed: result.failed }),
+      });
+    } catch (e: unknown) {
+      toaster.toast({ title: t("toolbox.title"), body: e instanceof Error ? e.message : t("toolbox.loadFailed") });
+    } finally { setBusy(""); }
+  };
   const cleanOrphan = (appid: string | number, path: string, hasSaves: boolean) => {
     confirmChoice(
       t("toolbox.cleanCompatTitle"),
@@ -96,6 +109,7 @@ function StorageTab() {
       <SizeRow label={t("toolbox.shader")} bytes={overview?.steam_shadercache_bytes} />
       <SizeRow label={t("toolbox.compat")} bytes={overview?.steam_compatdata_bytes} />
       <div className="nfd-actions">
+        <ActionButton disabled={!!busy} onClick={() => void repairCovers()}>{busy === "covers" ? t("toolbox.working") : t("toolbox.repairCovers")}</ActionButton>
         <ActionButton disabled={!!busy} onClick={() => void clean([STORAGE_CLEAN_TARGETS.coverCache])}>{t("toolbox.cleanCache")}</ActionButton>
         <ActionButton disabled={!!busy} onClick={() => void clean([STORAGE_CLEAN_TARGETS.logs])}>{t("toolbox.cleanLogs")}</ActionButton>
         <ActionButton disabled={!!busy || !orphanShaders.length} onClick={() => void clean([STORAGE_CLEAN_TARGETS.orphanedShadercache], orphanShaders.map(o => String(o.appid)))}>{t("toolbox.cleanShader")}{orphanShaders.length ? ` (${orphanShaders.length})` : ""}</ActionButton>

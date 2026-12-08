@@ -2,6 +2,8 @@
 
 ## 已完成
 
+- 0.5.1：107 项 Python 后端回归（含新增 `tests/test_v051_covers.py` 10 项测试覆盖标题清洗、Steam 多 CDN 镜像切换、Libretro `.webp`→`.png` 高速镜像改写、23,428 款离线 Switch 繁简中文索引匹配、`/proxy/steam_grid/{appid}` 越界与加载校验、失效 URL 按需补图与磁盘缓存、已安装游戏批量补图落盘）、22 项前端回归、TypeScript 类型检查、单入口生产构建与公开仓库凭据检查全部通过。Steam Deck OLED（SteamOS 3.9.5 / Decky v3.3.1）实机验证：全部 26 项已安装游戏与模拟器一键补图 **26/26（100%，0 失败）**（含 `塞尔达传说 智慧的再现` 989 KB、`GT赛车` 412 KB、`仁王3` 10 KB 同步写入 Steam `config/grid/`）；实时跨平台 `/proxy/cover` 抢救测试（Switch `十三机兵防卫圈`、PC `饿狼传说` / `电玩人生`、PS1 `最终幻想战略版`、FC `敲冰块`、GBA 旧链改写、Switch 自制 `fortheusers.org`）全部返回 `HTTP 200` 图片，SSRF 与非法 `Host` 保持 `HTTP 400` 拦截。
+
 - 0.5.0：97 项 Python 后端回归（含新增 `tests/test_v050_toolbox.py` 12 组测试覆盖存储顾问越界/孤立检测、模拟器多源探测与 ROM 扫描、本地存档快照创建/滚动清理/原子恢复与回滚、自更新器来源与重定向白名单/SHA-256 校验/原子交换、本地服务 Host 校验与严格 TLS）、22 项前端回归（含双语国际化、掌机管家辅助逻辑与 Steam 库标签熔断自愈测试）、TypeScript 类型检查、单入口生产构建与公开仓库凭据检查全部通过。Steam Deck OLED（SteamOS 3.9.5 / Decky v3.3.1）实机验证：`aria2c` 空载 CPU `0.0%`、恶意 `Host: evil.com` 拦截（HTTP 400）、SSRF 拦截（HTTP 400）、Libretro 404 HTML 拦截（HTTP 502）、真实 SteamOS 文件系统下 4 个 Toolbox 模块全部正常运行（识别 2TB NVMe 与 `GE-Proton11-17-x86_64`、探测 10 项已配置模拟器、21 项已安装游戏存档路径、正常访问 GitHub Releases API）。
 
 - 0.4.7：85 项 Python 后端回归（含新增 `tests/test_backend_refactor.py` 覆盖封面代理 SSRF/404 拦截、百度 OAuth 持久化、云存档原子恢复与越界防护、限时卸载与 mtime 缓存）、18 项前端回归、TypeScript 类型检查、干净单入口构建与公开仓库凭据检查全部通过。Steam Deck OLED（SteamOS 3.9.5 / Decky v3.3.1）实机验证：`aria2c` 空载 CPU 降至 `0.0%`、`/proxy/cover` 拦截 `127.0.0.1:8080`（HTTP 400）与 Libretro 404 HTML（HTTP 502）、通过系统 CA 正常拉取 Steam302 封面（HTTP 200 `image/jpeg`）、后台 10 秒轮询消除。

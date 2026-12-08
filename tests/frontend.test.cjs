@@ -485,7 +485,14 @@ test('toolbox helpers format storage, filter roms, and gate verified updates', (
   assert.equal(model.STORAGE_CLEAN_TARGETS.logs, 'logs');
   assert.equal(model.STORAGE_CLEAN_TARGETS.orphanedShadercache, 'orphaned_shadercache');
   assert.equal(model.STORAGE_CLEAN_TARGETS.orphanedCompatdata, 'orphaned_compatdata');
-  assert.equal(model.APP_VERSION, '0.5.0');
+  assert.equal(model.APP_VERSION, '0.5.1');
+  const api = fs.readFileSync(path.join(__dirname, '../src/api.ts'), 'utf8');
+  assert.match(api, /export const toolboxRepairCovers = callable/);
+  assert.match(api, /toolbox_repair_covers/);
+  const i18n = fs.readFileSync(path.join(__dirname, '../src/i18n.ts'), 'utf8');
+  for (const key of ['library.repairCovers', 'library.repairingCovers', 'library.repairCoversDone', 'toolbox.repairCovers']) {
+    assert.equal((i18n.match(new RegExp(`"${key}":`, 'g')) || []).length, 2, key);
+  }
 });
 
 test('library tab merge trips on patch errors, persists, and resets only when turned back on', async () => {

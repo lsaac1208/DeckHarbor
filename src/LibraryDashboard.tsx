@@ -2,7 +2,7 @@ import { ActionButton as ButtonItem, SelectField as DropdownItem, UIStyles, Page
 import { TextField, Focusable, SteamSpinner, Navigation, showModal } from "@decky/ui";
 import { toaster } from "@decky/api";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { libraryDashboard, libraryFavorite, libraryForget, uninstallGame, toolboxSaveSnapshotCreate } from "./api";
+import { libraryDashboard, libraryFavorite, libraryForget, uninstallGame, toolboxRepairCovers, toolboxSaveSnapshotCreate } from "./api";
 import type { LibraryGame } from "./api";
 import { launchLibraryGame, announceLibraryChange, requireData } from "./steamLaunch";
 import { selectLibraryGames, formatPlaytime } from "./libraryModel";
@@ -22,6 +22,9 @@ export default function LibraryDashboard({ compact = false }: { compact?: boolea
   const [sort, setSort] = useState("recent");
   const [showPlaytime, setShowPlaytime] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
+  const [repairing, setRepairing] = useState(false);
+  const [brokenCovers, setBrokenCovers] = useState<Record<string, boolean>>({});
+  const [coverStamp, setCoverStamp] = useState(0);
   const [snapped, setSnapped] = useState<Record<string, boolean>>({});
   const generation = useRef(0);
   const loadBusy = useRef(false);
@@ -77,11 +80,28 @@ export default function LibraryDashboard({ compact = false }: { compact?: boolea
         announceLibraryChange();
       }); }} />);
   };
+  const repairCovers = async () => {
+    if (repairing || actionBusy.current) return;
+    setRepairing(true);
+    try {
+      const result = requireData(await toolboxRepairCovers({}));
+      toaster.toast({
+        title: t("library.repairCovers"),
+        body: t("library.repairCoversDone", { repaired: result.repaired, ok: result.already_ok, failed: result.failed }),
+      });
+      setCoverStamp(Date.now());
+      setBrokenCovers({});
+      await load();
+    } catch (e: unknown) {
+      toaster.toast({ title: t("library.repairCovers"), body: e instanceof Error ? e.message : t("library.actionFailed") });
+    } finally { setRepairing(false); }
+  };
+  const coverSrc = (url: string) => !url || !coverStamp || url.startsWith("data:") ? url : `${url}${url.includes("?") ? "&" : "?"}v=${coverStamp}`;
   const installed = games.filter(g => !g.game_id.endsWith("_emulator"));
   return <div className={`nfd-ui nfd-dashboard${compact ? " nfd-qam-library" : ""}`}>
     <UIStyles />
     <PageHeader title={t("library.title")} subtitle={t("library.subtitle", { count: installed.length, running: installed.filter(g => g.running).length })}
-      actions={<><ButtonItem onClick={() => Navigation.Navigate(EMU_MANAGER_ROUTE)}>{t("library.emulators")}</ButtonItem><ButtonItem onClick={() => Navigation.Navigate(LIBRARY_ROUTE)}>{t("library.discover")}</ButtonItem><ButtonItem onClick={() => void load()}>{t("library.refresh")}</ButtonItem></>} />
+      actions={<><ButtonItem disabled={repairing || !!busy} onClick={() => void repairCovers()}>{repairing ? t("library.repairingCovers") : t("library.repairCovers")}</ButtonItem><ButtonItem onClick={() => Navigation.Navigate(EMU_MANAGER_ROUTE)}>{t("library.emulators")}</ButtonItem><ButtonItem onClick={() => Navigation.Navigate(LIBRARY_ROUTE)}>{t("library.discover")}</ButtonItem><ButtonItem onClick={() => void load()}>{t("library.refresh")}</ButtonItem></>} />
     <div className="nfd-search"><TextField label={t("library.search")} value={query} onChange={e => setQuery(e.target.value)} /></div>
     <div className="nfd-library-filters">
       <DropdownItem label={t("library.view")} selectedOption={filter} rgOptions={[{ data: "all", label: t("library.allGames") }, { data: "recent", label: t("library.recent") }, { data: "favorites", label: t("library.favorites") }, { data: "running", label: t("library.running") }]} onChange={o => setFilter(o.data as LibraryFilter)} />
@@ -93,7 +113,7 @@ export default function LibraryDashboard({ compact = false }: { compact?: boolea
     <Focusable className="nfd-library-items" flow-children="column">
       {visible.map(game => <Focusable key={game.game_id} className="nfd-library-row" flow-children="row">
         <div className="nfd-game-summary" role="button" onClick={() => { if (!busy && !game.running && game.available !== false) void act(game, () => launchLibraryGame(game.game_id)); }}>
-          {game.cover_url ? <img className="nfd-game-cover" src={game.cover_url} alt="" loading="lazy" /> : <div className="nfd-game-cover">{(game.platform || "PC").toUpperCase()}</div>}
+          {game.cover_url && !brokenCovers[`${game.game_id}|${game.cover_url}`] ? <img className="nfd-game-cover" src={coverSrc(game.cover_url)} alt="" loading="lazy" onError={() => setBrokenCovers(current => ({ ...current, [`${game.game_id}|${game.cover_url}`]: true }))} /> : <div className="nfd-game-cover">{(game.platform || "PC").toUpperCase()}</div>}
           <div className="nfd-game-copy"><div className="nfd-game-title">{game.title || game.game_id}{snapped[game.game_id] && <span className="nfd-badge">{t("library.snapshotted")}</span>}</div><div className="nfd-muted">{game.running ? t("library.runningNow") : game.available === false ? t("library.missing") : (game.platform || "PC").toUpperCase()}{game.favorite ? ` · ${t("library.favoriteMark")}` : ""}</div>
             {showPlaytime && <div className="nfd-muted">{t("library.playtime", { time: formatPlaytime(game.playtime_seconds) })}</div>}
             <div className="nfd-muted">{game.last_played ? t("library.lastPlayed", { date: new Date(game.last_played * 1000).toLocaleDateString(locale) }) : t("library.never")}</div>

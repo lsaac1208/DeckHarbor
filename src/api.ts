@@ -456,6 +456,7 @@ export type StorageOverview = {
   protons: StorageProton[];
 };
 export type StorageCleanResult = { freed_bytes: number; cleaned: string[]; skipped: string[] };
+export type CoverRepairResult = { total: number; already_ok: number; repaired: number; failed: number; updated_records: number };
 export type DiscoveredEmulator = {
   platform: string;
   name: string;
@@ -489,6 +490,7 @@ export type ToolboxUpdate = {
 
 export const toolboxStorageOverview = callable<[], ApiResult<StorageOverview>>("toolbox_storage_overview");
 export const toolboxStorageClean = callable<[{ targets: string[]; orphan_appids?: string[] }], ApiResult<StorageCleanResult>>("toolbox_storage_clean");
+export const toolboxRepairCovers = callable<[{ force?: boolean }?], ApiResult<CoverRepairResult>>("toolbox_repair_covers");
 export const toolboxDiscoverEmulators = callable<[], ApiResult<{ emulators: DiscoveredEmulator[] }>>("toolbox_discover_emulators");
 export const toolboxApplyDiscoveredEmulator = callable<[{ platform: string; executable: string; rom_dir?: string }], ApiResult<{ platform: string; configured: boolean }>>("toolbox_apply_discovered_emulator");
 export const toolboxScanRoms = callable<[{ platform?: string; limit?: number }?], ApiResult<{ roms: DiscoveredRom[]; scanned_dirs: string[] }>>("toolbox_scan_roms");

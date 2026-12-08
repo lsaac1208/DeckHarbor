@@ -2,9 +2,9 @@
 
 **在 SteamOS 中管理游戏库、发现游戏与配置模拟器的 Decky 插件。**
 
-基于 **NewFreedeck v0.3** 升级开发，当前版本 **0.5.0**。这是独立的二次开发版本，不是原项目、Valve 或 Decky 的官方发行版。
+基于 **NewFreedeck v0.3** 升级开发，当前版本 **0.5.1**。这是独立的二次开发版本，不是原项目、Valve 或 Decky 的官方发行版。
 
-> **0.5.0 旗舰升级**：全新推出四合一「**掌机管家（Toolbox）**」——存储与 GE-Proton 体检清理顾问、EmuDeck/RetroDECK/Flatpak 零配置模拟器探测与批量 ROM 雷达、零云盘依赖的本地存档时光机（恢复前自动回滚快照）、SHA-256 校验的 GitHub Releases 原子自更新；新增中英双语国际化、Steam 库标签融合自愈熔断器、设置页 SteamGridDB API Key 配置，并彻底移除全局不安全 SSL 覆盖与补齐本地服务 `Host` 防 DNS Rebinding 校验。详见 [0.5.0 变更记录](CHANGELOG-0.5.0.md)。
+> **0.5.1 最新升级**：全新内置**全平台免 Key 智能封面补全引擎**（Steam 商店多 CDN 镜像 + 23,428 款离线 Switch 官方封绘索引 + GitHub Libretro 盒绘树高速镜像 + 可选 SteamGridDB），自动抢救旧目录失效图床、空封面与 SVG 占位符；「我的游戏」优先直读 Steam 本地 `config/grid/` 并新增**一键补全缺失封面**。详见 [0.5.1 变更记录](CHANGELOG-0.5.1.md) · [0.5.0 变更记录](CHANGELOG-0.5.0.md)。
 
 ![DeckHarbor 发现页面](docs/screenshots/discover.png)
 

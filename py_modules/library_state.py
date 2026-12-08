@@ -74,3 +74,35 @@ class LibraryState:
             return [dict(game, **{key: data.get(str(game.get('game_id', '')), {}).get(key, default)
                                   for key, default in [('favorite', False), ('playtime_seconds', 0), ('last_played', 0), ('sessions', 0)]},
                          running=str(game.get('game_id', '')) in self.active) for game in games]
+
+
+def decorate_library_cover(game, proxy, *, home=None):
+    """Pick a local emulator icon, Steam grid file, or proxied cover for one library row."""
+    from cover_resolver import emulator_icon_url, find_steam_grid_file
+
+    item = dict(game or {})
+    cover = str(item.get("cover_url") or "").strip()
+    platform = str(item.get("platform") or "").strip()
+    title = str(item.get("title") or item.get("title_zh") or "")
+    title_en = str(item.get("title_en") or "")
+    gid = str(item.get("game_id") or "")
+    game_type = str(item.get("game_type") or "")
+    try:
+        appid = int(item.get("steam_appid") or 0)
+    except (TypeError, ValueError):
+        appid = 0
+    if appid < 1 or appid > 4294967295:
+        appid = 0
+    emulator = gid.endswith("_emulator") or game_type in {"emulator_tool", "emulator"} or title.endswith("模拟器")
+    if emulator and not cover:
+        icon = emulator_icon_url(platform)
+        if icon:
+            item["cover_url"] = icon
+            return item
+    if appid:
+        grid = find_steam_grid_file(appid, home)
+        if grid is not None:
+            item["cover_url"] = f"http://127.0.0.1:20065/proxy/steam_grid/{appid}"
+            return item
+    item["cover_url"] = proxy(cover, title=title, title_en=title_en, platform=platform, appid=appid)
+    return item
