@@ -127,11 +127,10 @@ def _sanitize_for_socket(obj, _depth=0):
     return obj
 
 def _fix_fs_path(path_str: str) -> str:
-    """还原 os.walk 读到的损坏中文路径（GBK 文件名）。
+    """还原 os.walk 读到的损坏中文路径（GBK 文件名），并同步将磁盘原文件重命名为 UTF-8。
 
     7zz 在 UTF-8 系统解压 GBK zip 时，文件名被 surrogateescape 读取（产生 \\udcXX 范围字符）。
-    surrogateescape 反向编码可还原原始字节，再尝试常见编码解码，得到正确路径。
-    解码失败则原样返回（已由 _ok 清洗兜底）。
+    若只返回 UTF-8 字符串却不重命名磁盘上的实际文件/目录，后续模拟器按 UTF-8 路径启动会报文件不存在。
     """
     if not isinstance(path_str, str) or not any(0xDC80 <= ord(ch) <= 0xDCFF for ch in path_str):
         return path_str
@@ -144,6 +143,26 @@ def _fix_fs_path(path_str: str) -> str:
             fixed = raw.decode(enc)
             # 解码成功且没有再次产生 surrogate 才采用
             if not any(0xD800 <= ord(ch) <= 0xDFFF for ch in fixed):
+                fixed_bytes = fixed.encode('utf-8')
+                if raw != fixed_bytes and os.path.exists(raw) and not os.path.exists(fixed_bytes):
+                    try:
+                        # 逐级尝试把包含非 UTF-8 字节的路径段重命名为 UTF-8
+                        cur_raw = b"/" if raw.startswith(b"/") else b""
+                        parts = [p for p in raw.split(b"/") if p]
+                        for part in parts:
+                            next_raw = os.path.join(cur_raw, part)
+                            try:
+                                part.decode('utf-8')
+                                cur_raw = next_raw
+                            except UnicodeDecodeError:
+                                dec_part = part.decode(enc).encode('utf-8')
+                                next_fixed = os.path.join(cur_raw, dec_part)
+                                if os.path.exists(next_raw) and not os.path.exists(next_fixed):
+                                    os.rename(next_raw, next_fixed)
+                                cur_raw = next_fixed if os.path.exists(next_fixed) else next_raw
+                        return cur_raw.decode('utf-8', 'surrogateescape')
+                    except OSError:
+                        return path_str
                 return fixed
         except Exception:
             continue
@@ -1709,13 +1728,13 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             decky.logger.error("download_start: cloud subsystem not ready")
             return _err("云盘子系统未就绪")
 
-        # ── 多盘游戏检测：找到所有兄弟盘，一次性下载全部 ──
-        # catalog_items 是扁平列表，先分组才能找到多盘条目
+        # ── 多盘游戏检测：仅对真正的多光盘游戏（multi_disc=True）一次性下载全部兄弟盘 ──
+        # 注意：FC/MD/GBA 等多汉化/多版本分组（multi_disc=False）只下载用户选中的单个版本
         grouped_catalog = _group_catalog_items(self._catalog_items)
         disc_variants: list[dict] = []
         is_multi_disc = False
         for item in grouped_catalog:
-            if item.get("grouped") and len(item.get("variants", [])) >= 2:
+            if item.get("grouped") and item.get("multi_disc") and len(item.get("variants", [])) >= 2:
                 for v in item.get("variants", []):
                     if str(v.get("game_id", "")) == game_id:
                         is_multi_disc = True
@@ -1766,7 +1785,8 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 decky.logger.error("download_start: multi-disc share resolution failed (%s)", type(e).__name__)
                 return _err(str(e))
 
-            # 匹配所有盘文件
+            # 匹配所有盘文件（兼容 MB/Mb 大小写差异及归一化回退）
+            from install_pipeline import match_files as _match_disc_files
             dl_urls, dl_names, dl_sizes = [], [], []
             total_size = 0
             for disc_name in all_disc_names:
@@ -1775,6 +1795,16 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     if f.name == disc_name:
                         target = f
                         break
+                if not target:
+                    disc_lower = disc_name.lower()
+                    for f in all_files:
+                        if str(f.name or "").lower() == disc_lower:
+                            target = f
+                            break
+                if not target:
+                    matched_disc = _match_disc_files(disc_name, all_files)
+                    if matched_disc:
+                        target = matched_disc[0]
                 if not target:
                     decky.logger.warning("download_start: disc file not found: %s", disc_name)
                     continue
@@ -1854,23 +1884,39 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             # ── 文件匹配（install_pipeline 模块化处理）──
             from install_pipeline import match_files, match_folder, classify_game, is_archive, _collect_split_archive_parts
 
-            game_type = classify_game(game_id, "", file_name)
+            plat = self._get_platform_for_game(game_id)
+            game_type = classify_game(game_id, plat, file_name)
             all_files = resolved.files  # 不过滤目录，PS3 需要
 
-            # PS3：先找文件夹
+            # PS3：先找文件夹，再按需展开该单个游戏目录
             dl_files: list = []
-            if game_type == "emulator_rom":
-                plat = self._get_platform_for_game(game_id)
-                if plat in ("ps3",):
-                    folder = match_folder(file_name, all_files)
-                    if folder:
-                        dl_files = [f for f in all_files
-                                    if not f.is_directory and str(f.path or "").startswith(str(folder.path or ""))]
+            if game_type == "emulator_rom" and plat in ("ps3",):
+                folder = match_folder(file_name, all_files)
+                if folder:
+                    folder_prefix = str(folder.path or folder.name or "")
+                    dl_files = [
+                        f for f in all_files
+                        if not f.is_directory and folder_prefix and str(f.path or "").startswith(folder_prefix)
+                    ]
+                    if not dl_files and hasattr(self._tianyi, "list_share_files"):
+                        sub_files = await self._tianyi.list_share_files(
+                            resolved.share_id,
+                            cred,
+                            folder_id=folder.file_id,
+                            share_code=resolved.share_code,
+                            access_code=resolved.access_code,
+                        )
+                        dl_files = [f for f in sub_files if not f.is_directory]
+                    dl_files.sort(key=lambda f: str(f.name or "").lower())
+                    if dl_files:
                         decky.logger.info("download_start: PS3 folder=%s matched, %d files",
                                           folder.name, len(dl_files))
                     else:
-                        decky.logger.error("download_start: PS3 folder not found for %s", file_name)
-                        return _err(f"PS3: 未找到匹配文件夹（目标: {file_name}）")
+                        decky.logger.error("download_start: PS3 folder %s contains no files", folder.name)
+                        return _err(f"PS3: 文件夹 {folder.name} 内没有可下载文件")
+                else:
+                    decky.logger.error("download_start: PS3 folder not found for %s", file_name)
+                    return _err(f"PS3: 未找到匹配文件夹（目标: {file_name}）")
 
             if not dl_files:
                 # 非 PS3 路径：正常文件匹配
@@ -2267,15 +2313,25 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         if game_type == "emulator_rom":
             rom_path = task.get("rom_path", "")
             if not rom_path:
-                # 在 extract_output 中递归搜索 ROM 文件，多盘游戏优先 Disc 1/A
+                # 在 extract_output 中递归搜索 ROM 文件，多盘游戏优先 Disc 1/A，PS3 兼容 EBOOT.BIN
                 found_roms = []
                 for root, _, files in os.walk(extract_output):
                     for fname in files:
-                        if is_rom(fname, platform):
+                        if is_rom(fname, platform) or (platform == "ps3" and fname.upper() == "EBOOT.BIN"):
                             found_roms.append(os.path.join(root, fname))
                 if found_roms:
-                    # 排序：Disc 1/A 排前面
-                    found_roms.sort(key=lambda p: os.path.basename(p).lower())
+                    if platform == "ps3":
+                        def _ps3_rom_rank(p: str):
+                            norm = p.replace("\\", "/").lower()
+                            if norm.endswith("/ps3_game/usrdir/eboot.bin"):
+                                return (0, norm)
+                            if os.path.basename(norm) == "eboot.bin":
+                                return (1, norm)
+                            return (2, norm)
+                        found_roms.sort(key=_ps3_rom_rank)
+                    else:
+                        # 排序：Disc 1/A 排前面
+                        found_roms.sort(key=lambda p: os.path.basename(p).lower())
                     rom_path = found_roms[0]
                     decky.logger.info("_auto_import: selected ROM %s (of %d found)",
                                       os.path.basename(rom_path), len(found_roms))
@@ -2651,11 +2707,12 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             if os.path.isfile(fpath) and needs_extraction(fname, platform):
                 archive_files.append(fpath)
 
-        # 分卷去重：只保留主归档（.zip/.7z/.rar），跳过从属分卷（.z01/.z02/.r01 等）
-        # 7zz 解压主归档时会自动发现同目录下的分卷文件
+        # 分卷去重：只保留主归档（.zip/.7z/.rar）或首卷（.part1.rar / .001），跳过从属分卷
+        # 7zz 解压主归档/首卷时会自动发现同目录下的其余分卷文件
         if len(archive_files) >= 2:
             archive_names = {os.path.basename(af): af for af in archive_files}
             main_archives = []
+            numbered_groups: dict[str, list[tuple[int, str, str]]] = {}
             for af in archive_files:
                 fname = os.path.basename(af)
                 base = _pipeline_split_base(fname)
@@ -2670,11 +2727,20 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                         base,  # .001 无扩展名分卷的主文件
                     ]
                     is_part = any(mc in archive_names and mc != fname for mc in main_candidates)
-                    if not is_part:
-                        # 主归档不在列表中，保留此分卷（7zz 可直接从分卷解压）
-                        main_archives.append(af)
-                    else:
+                    if is_part:
                         decky.logger.info("_auto_extract: skipping split part %s (main archive present)", fname)
+                    else:
+                        # 无单独主归档的连续分卷（如 PS3CH002.part1.rar..part8.rar / xxx.7z.001..004）
+                        # 每组仅保留编号最小的首卷，避免重复对 part2/part3 执行 7zz 导致解压失败
+                        m_num = re.search(r'(?:\.part(\d+)\.(?:rar|7z|zip)|\.(\d{2,4})|\.[rz](\d{2,4}))$', fname, re.I)
+                        part_no = int(next((g for g in m_num.groups() if g), "999999")) if m_num else 999999
+                        numbered_groups.setdefault(base.lower(), []).append((part_no, fname.lower(), af))
+            for _gbase, _parts in numbered_groups.items():
+                _parts.sort(key=lambda item: (item[0], item[1]))
+                main_archives.append(_parts[0][2])
+                for _, _skip_name, _ in _parts[1:]:
+                    decky.logger.info("_auto_extract: skipping split volume %s (first volume %s selected)",
+                                      _skip_name, os.path.basename(_parts[0][2]))
             archive_files = main_archives
 
         # 非归档文件（ROM）→ 跳过解压，标记完成
@@ -3973,7 +4039,11 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 if _has_lsfg:
                     _prefix = _lsfg_prefix(platform)
                     if "lsfg" not in launch_opts:
-                        launch_opts = f"{_prefix} {launch_opts}".strip()
+                        if "%command%" in launch_opts:
+                            _clean_prefix = _prefix.replace("%command%", "").strip()
+                            launch_opts = launch_opts.replace("%command%", f"{_clean_prefix} %command%", 1).strip()
+                        else:
+                            launch_opts = f"{_prefix} {launch_opts}".strip()
                     decky.logger.info("steam_finish_import: LSFG prefix added platform=%s", platform)
                 else:
                     decky.logger.info("steam_finish_import: LSFG skipped (lsfg not installed) platform=%s", platform)

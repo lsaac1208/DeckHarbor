@@ -2,9 +2,9 @@
 
 **在 SteamOS 中管理游戏库、发现游戏与配置模拟器的 Decky 插件。**
 
-基于 **NewFreedeck v0.3** 升级开发，当前版本 **0.5.2**。这是独立的二次开发版本，不是原项目、Valve 或 Decky 的官方发行版。
+基于 **NewFreedeck v0.3** 升级开发，当前版本 **0.5.3**。这是独立的二次开发版本，不是原项目、Valve 或 Decky 的官方发行版。
 
-> **0.5.2 最新升级**：修复库内 `DECKHARBOR` 与所有 2 列按钮组的 2D 手柄方向键导航（`↑↓` 竖直切换、`←→` 左右切换）；补齐 Steam 首页 1 号位横向宽图封面（`{appid}.{ext}` / `eAssetType=3`）并升级 23,263 款 Switch 离线索引内置官方 16:9 横幅，彻底消除 Steam 首页蓝底白字卡片。详见 [0.5.2 变更记录](CHANGELOG-0.5.2.md) · [0.5.1 变更记录](CHANGELOG-0.5.1.md) · [0.5.0 变更记录](CHANGELOG-0.5.0.md)。
+> **0.5.3 最新升级**：彻底修复 PS3（天翼云 `folderList` 按需展开 + 分卷解压 + `EBOOT.BIN` 导入）、FC / MD（`MB`/`Mb` 大小写匹配 + 多汉化版本误判多盘）全平台模拟器下载问题，修复 LSFG 双 `%command%` 与 GBK 压缩包中文文件名落盘，并按 Steam Deck 实机 SDL 硬件键值统一重构 Lime3DS / melonDS / RPCS3 / Nestopia / Eden 手柄映射。详见 [0.5.3 变更记录](CHANGELOG-0.5.3.md) · [0.5.2 变更记录](CHANGELOG-0.5.2.md) · [0.5.1 变更记录](CHANGELOG-0.5.1.md) · [0.5.0 变更记录](CHANGELOG-0.5.0.md)。
 
 ![DeckHarbor 发现页面](docs/screenshots/discover.png)
 

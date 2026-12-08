@@ -62,6 +62,22 @@ class TianyiCloudProvider:
             root_dir_id=root_dir_id,
         )
 
+    async def list_share_files(
+        self,
+        share_id: str,
+        credential: CloudCredential,
+        *,
+        folder_id: str = "",
+        share_code: str = "",
+        access_code: str = "",
+    ):
+        return await tianyi_resolver.list_share_files(
+            share_id, credential,
+            folder_id=folder_id,
+            share_code=share_code,
+            access_code=access_code,
+        )
+
     # ── 直链 ──────────────────────────────
 
     async def fetch_direct_link(

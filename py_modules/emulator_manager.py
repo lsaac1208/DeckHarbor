@@ -15,11 +15,11 @@ CONFIGS = {
     'switch': ['user/config/qt-config.ini'],
     'ps1': ['settings.ini', 'portable.txt'],
     'ps2': ['inis/PCSX2.ini', 'inis/PCSX2_ui.ini', 'portable.ini'],
-    'ps3': ['config/rpcs3/config.yml'],
+    'ps3': ['config/rpcs3/config.yml', 'config/rpcs3/input_configs/global/Default.yml'],
     'psp': ['memstick/PSP/SYSTEM/ppsspp.ini', 'portable.txt'],
     '3ds': ['user/config/qt-config.ini'], 'gba': ['config.ini', 'portable.ini'],
     'nds': ['melonDS.ini', 'melonDS.toml'],
-    'fc': ['config/nestopia/nestopia.conf'], 'md': ['config/blastem/blastem.cfg'],
+    'fc': ['config/nestopia/nestopia.conf', 'config/nestopia/input.conf'], 'md': ['config/blastem/blastem.cfg'],
 }
 GUIDANCE = {
     'switch': '密钥放在 user/keys；固件请在模拟器中安装。',

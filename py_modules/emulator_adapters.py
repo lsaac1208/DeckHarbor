@@ -117,23 +117,69 @@ class EmulatorAdapter:
     # ── Qt 模拟器通用控制器 (Eden / Lime3DS) ──
 
     def _write_qt_player_bindings(self, cfg, player: int = 0):
+        """写入 Steam Deck 实机验证过的 SDL 原始手柄索引（a:b0, b:b1, x:b2, y:b3, LB:b4, RB:b5, View:b6, Menu:b7, Guide:b8, L3:b9, R3:b10, D-Pad:hat0, LS:a0/a1, LT:a2, RS:a3/a4, RT:a5）。"""
         section = "Controls"
-        if section not in cfg: cfg.add_section(section)
-        prefix = f"player_{player}_" if self.platform == "switch" else ""
-        cfg.set(section, f"{prefix}connected", "true")
+        if section not in cfg:
+            cfg.add_section(section)
         if self.platform == "switch":
-            cfg.set(section, f"{prefix}type", "0")
-        buttons = {"a": 1, "b": 0, "x": 3, "y": 2, "l": 9, "r": 10,
-                   "up": 11, "down": 12, "left": 13, "right": 14,
-                   "start": 6, "select": 4, "plus": 6, "minus": 4,
-                   "lstick": 7, "rstick": 8, "home": 5}
-        for name, code in buttons.items():
-            cfg.set(section, f"{prefix}button_{name}", f'"engine:sdl,joystick:0,guid:{STEAM_DECK_SDL_GUID},port:0,button:{code}"')
-        for name, axis in (("zl", 4), ("zr", 5)):
-            cfg.set(section, f"{prefix}button_{name}", f'"engine:sdl,joystick:0,guid:{STEAM_DECK_SDL_GUID},port:0,axis:{axis},threshold:0.5,direction:+"')
-        sticks = (("lstick", 0, 1), ("rstick", 2, 3)) if self.platform == "switch" else (("circle_pad", 0, 1), ("c_stick", 2, 3))
-        for name, x, y in sticks:
-            cfg.set(section, f"{prefix}analog_{name}", f'"engine:sdl,joystick:0,guid:{STEAM_DECK_SDL_GUID},port:0,axis_x:{x},axis_y:{y},deadzone:0.15"')
+            prefix = f"player_{player}_"
+            self._qt_set_str(cfg, section, f"{prefix}connected", "true")
+            self._qt_set_str(cfg, section, f"{prefix}type", "0")
+            buttons = {
+                "a": 1, "b": 0, "x": 3, "y": 2,
+                "l": 4, "r": 5, "minus": 6, "plus": 7,
+                "home": 8, "lstick": 9, "rstick": 10,
+            }
+            for name, code in buttons.items():
+                self._qt_set_str(
+                    cfg, section, f"{prefix}button_{name}",
+                    f'"engine:sdl,port:0,guid:{STEAM_DECK_SDL_GUID},button:{code}"',
+                )
+            for name, direction in (("dup", "up"), ("ddown", "down"), ("dleft", "left"), ("dright", "right")):
+                self._qt_set_str(
+                    cfg, section, f"{prefix}button_{name}",
+                    f'"engine:sdl,port:0,guid:{STEAM_DECK_SDL_GUID},hat:0,direction:{direction}"',
+                )
+            for name, axis in (("zl", 2), ("zr", 5)):
+                self._qt_set_str(
+                    cfg, section, f"{prefix}button_{name}",
+                    f'"engine:sdl,port:0,guid:{STEAM_DECK_SDL_GUID},axis:{axis},threshold:0.500000,invert:+"',
+                )
+            for name, x, y in (("lstick", 0, 1), ("rstick", 3, 4)):
+                self._qt_set_str(
+                    cfg, section, f"{prefix}{name}",
+                    f'"engine:sdl,port:0,guid:{STEAM_DECK_SDL_GUID},axis_x:{x},axis_y:{y},deadzone:0.150000"',
+                )
+        else:
+            # Lime3DS / Citra 使用 profiles\1\* 键名
+            prefix = "profiles\\1\\"
+            cfg.set(section, "profile", "0")
+            cfg.set(section, r"profile\default", "false")
+            cfg.set(section, r"profiles\size", "1")
+            buttons = {
+                "a": 1, "b": 0, "x": 3, "y": 2,
+                "l": 4, "r": 5, "select": 6, "start": 7, "home": 8,
+            }
+            for name, code in buttons.items():
+                self._qt_set_str(
+                    cfg, section, f"{prefix}button_{name}",
+                    f'"button:{code},engine:sdl,guid:{STEAM_DECK_SDL_GUID},port:0"',
+                )
+            for direction in ("up", "down", "left", "right"):
+                self._qt_set_str(
+                    cfg, section, f"{prefix}button_{direction}",
+                    f'"direction:{direction},engine:sdl,guid:{STEAM_DECK_SDL_GUID},hat:0,port:0"',
+                )
+            for name, axis in (("zl", 2), ("zr", 5)):
+                self._qt_set_str(
+                    cfg, section, f"{prefix}button_{name}",
+                    f'"axis:{axis},direction:+,engine:sdl,guid:{STEAM_DECK_SDL_GUID},port:0,threshold:0.5"',
+                )
+            for name, x, y in (("circle_pad", 0, 1), ("c_stick", 3, 4)):
+                self._qt_set_str(
+                    cfg, section, f"{prefix}{name}",
+                    f'"axis_x:{x},axis_y:{y},deadzone:0.15,engine:sdl,guid:{STEAM_DECK_SDL_GUID},port:0"',
+                )
 
     def bootstrap_install(self, install_dir: str,
                           _settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -358,7 +404,46 @@ class Rpcs3Adapter(EmulatorAdapter):
         cfg = cfg or {}
         cfg.setdefault('Video', {})['Renderer'] = 'Vulkan'
         config.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding='utf-8')
-        return ['RPCS3 Vulkan 配置已写入；固件、语言和手柄请在模拟器内完成首次设置']
+        pad_cfg = Path(root_dir) / 'config/rpcs3/input_configs/global/Default.yml'
+        if not pad_cfg.exists():
+            pad_cfg.parent.mkdir(parents=True, exist_ok=True)
+            pad_cfg.write_text(
+                "Player 1 Input:\n"
+                "  Handler: Evdev\n"
+                "  Device: Microsoft X-Box 360 pad 0\n"
+                "  Config:\n"
+                "    Left Stick Left: LX-\n"
+                "    Left Stick Down: LY+\n"
+                "    Left Stick Right: LX+\n"
+                "    Left Stick Up: LY-\n"
+                "    Right Stick Left: RX-\n"
+                "    Right Stick Down: RY+\n"
+                "    Right Stick Right: RX+\n"
+                "    Right Stick Up: RY-\n"
+                "    Start: Start\n"
+                "    Select: Select\n"
+                "    PS Button: Mode\n"
+                "    Square: X\n"
+                "    Cross: A\n"
+                "    Circle: B\n"
+                "    Triangle: Y\n"
+                "    Left: Hat0 X-\n"
+                "    Down: Hat0 Y+\n"
+                "    Right: Hat0 X+\n"
+                "    Up: Hat0 Y-\n"
+                "    R1: TR\n"
+                "    R2: RZ+\n"
+                "    R3: Thumb R\n"
+                "    L1: TL\n"
+                "    L2: LZ+\n"
+                "    L3: Thumb L\n"
+                "    Left Stick Deadzone: 8000\n"
+                "    Right Stick Deadzone: 8000\n"
+                "    Enable Vibration: true\n"
+                "  Buddy Device: \"Null\"\n",
+                encoding='utf-8',
+            )
+        return ['RPCS3 Vulkan 与 Steam Deck 手柄配置已写入；固件与 PKG 请在模拟器内安装']
 
 
 # ═══════════════════════════════════════════════
@@ -516,15 +601,29 @@ class MelondsAdapter(EmulatorAdapter):
 
     def write_config(self, root_dir: str) -> List[str]:
         from pathlib import Path
-        # Legacy 0.9.x reads flat key=value lines; 1.x migrates these on first run.
-        # Do not overwrite the TOML generated by a newer version.
-        if (Path(root_dir) / 'melonDS.toml').exists():
+        import re
+        # Legacy 0.9.x reads flat key=value lines; 1.x uses melonDS.toml.
+        toml_path = Path(root_dir) / 'melonDS.toml'
+        if toml_path.exists():
+            text = toml_path.read_text(encoding='utf-8')
+            m = re.search(r'(?ms)(\[Instance0\.Joystick\]\n)(.*?)(?=\n\[|\Z)', text)
+            if m and re.search(r'(?m)^A\s*=\s*-1\s*$', m.group(2)):
+                sec = m.group(2)
+                joy_defaults = {
+                    'A': 1, 'B': 0, 'X': 3, 'Y': 2, 'L': 4, 'R': 5, 'Select': 6, 'Start': 7,
+                    'Up': 17891585, 'Down': 16843012, 'Left': 1114376, 'Right': 65794,
+                    'HK_SwapScreens': 35782655, 'HK_FastForward': 86114303,
+                }
+                for k, v in joy_defaults.items():
+                    sec = re.sub(rf'(?m)^{re.escape(k)}\s*=\s*-1\s*$', f'{k} = {v}', sec)
+                toml_path.write_text(text[:m.start(2)] + sec + text[m.end(2):], encoding='utf-8')
+                return ['已为 melonDS.toml 补齐 Steam Deck 手柄映射（十字键+左摇杆、LT 切屏、RT 加速）']
             return ['检测到新版 melonDS.toml，保留现有设置；请在模拟器中调整手柄和显示']
         values = {'JoystickID': '0', 'ScreenLayout': '0', 'ScreenUseGL': '1',
                   'AudioVolume': '256', 'FirmwareLanguage': '1', 'ExternalBIOSEnable': '0',
                   'Joy_A': '1', 'Joy_B': '0', 'Joy_X': '3', 'Joy_Y': '2',
                   'Joy_L': '4', 'Joy_R': '5', 'Joy_Start': '7', 'Joy_Select': '6',
-                  'Joy_Up': '257', 'Joy_Down': '260', 'Joy_Left': '264', 'Joy_Right': '258'}
+                  'Joy_Up': '17891585', 'Joy_Down': '16843012', 'Joy_Left': '1114376', 'Joy_Right': '65794'}
         path = Path(root_dir) / 'melonDS.ini'
         existing = {}
         if path.exists():
@@ -534,7 +633,7 @@ class MelondsAdapter(EmulatorAdapter):
         # Preserve hardware-specific input when already configured.
         for key, value in values.items(): existing.setdefault(key, value)
         path.write_text(''.join(f'{key}={value}\n' for key, value in existing.items()), encoding='utf-8')
-        return ['melonDS 0.9.x 配置已写入（新版首次启动可迁移）；触屏与手柄请在模拟器中检查']
+        return ['melonDS Steam Deck 配置已写入（十字键+左摇杆可用）；新版首次启动可自动迁移']
 
 
 # ═══════════════════════════════════════════════
@@ -558,7 +657,17 @@ class NestopiaAdapter(EmulatorAdapter):
         if not cfg.has_section('frontend'): cfg.add_section('frontend')
         cfg.set('frontend', 'v_fullscreen', '1')
         with path.open('w', encoding='utf-8') as file: cfg.write(file)
-        return ['Nestopia UE 1.53.x 全屏配置已写入；按键请在模拟器 Input 中绑定，保留已有 input.conf']
+        input_path = Path(root_dir) / 'config/nestopia/input.conf'
+        if not input_path.exists():
+            input_path.write_text(
+                "[gamepad1]\n"
+                "kb_u=Up\nkb_d=Down\nkb_l=Left\nkb_r=Right\n"
+                "kb_select=Right Shift\nkb_start=Return\nkb_a=Z\nkb_b=A\nkb_ta=X\nkb_tb=S\n"
+                "js_u=j0h01\njs_d=j0h04\njs_l=j0h08\njs_r=j0h02\n"
+                "js_select=j0b6\njs_start=j0b7\njs_a=j0b1\njs_b=j0b0\njs_ta=j0b3\njs_tb=j0b2\n",
+                encoding='utf-8',
+            )
+        return ['Nestopia UE 全屏与 Steam Deck 手柄配置已写入（保留已有 input.conf）']
 
 
 # ═══════════════════════════════════════════════

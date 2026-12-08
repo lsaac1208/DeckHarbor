@@ -125,10 +125,19 @@ async def list_share_files(
     credential: CloudCredential,
     *,
     folder_id: str = "",
+    share_code: str = "",
+    access_code: str = "",
 ) -> list[ShareFile]:
-    """列出分享内的直接文件（供文件夹递归使用）。"""
+    """列出分享内指定文件夹的文件（供 PS3 等大目录分享按需展开单个子目录）。"""
     async with create_session() as session:
-        return await _list_files(session, credential.cookie, share_id, folder_id=folder_id)
+        return await _list_files(
+            session,
+            credential.cookie,
+            share_id,
+            share_code=share_code,
+            access_code=access_code,
+            folder_id=folder_id,
+        )
 
 
 # ── 内部 ──────────────────────────────────
@@ -221,23 +230,34 @@ async def _get_share_info(
     return share_id, root_file_id, title, direct_file
 
 
+_MAX_AUTO_RECURSE_FOLDERS = 10
+
+
 async def _list_files(
     session: aiohttp.ClientSession,
     cookie: str,
     share_id: str,
     *,
-    share_code: str,
+    share_code: str = "",
     access_code: str = "",
     folder_id: str = "",
     _depth: int = 0,
+    _parent_path: str = "",
 ) -> list[ShareFile]:
-    """列出分享内的文件。"""
+    """列出分享内的文件与文件夹。"""
 
     url = "https://api.cloud.189.cn/open/share/listShareDir.action"
     result: list[ShareFile] = []
     seen_ids: set[str] = set()
     page_num = 1
     total_count = 0
+
+    referer = (
+        f"https://cloud.189.cn/t/{share_code}"
+        + (f"?{urlencode({'pwd': access_code})}" if access_code else "")
+        if share_code
+        else "https://cloud.189.cn/"
+    )
 
     while page_num <= 50:
         body = {
@@ -262,7 +282,7 @@ async def _list_files(
             data=body,
             as_form=True,
             extra_headers={
-                "Referer": f"https://cloud.189.cn/t/{share_code}" + (f"?{urlencode({'pwd': access_code})}" if access_code else ""),
+                "Referer": referer,
                 "Sign-Type": "1",
             },
         )
@@ -281,53 +301,66 @@ async def _list_files(
                 total_count = 0
 
         raw_files = file_list_ao.get("fileList", [])
-        if not isinstance(raw_files, list) or not raw_files:
+        raw_folders = file_list_ao.get("folderList", [])
+        if not isinstance(raw_files, list):
+            raw_files = []
+        if not isinstance(raw_folders, list):
+            raw_folders = []
+        page_items = len(raw_files) + len(raw_folders)
+        if page_items == 0:
             break
 
         added = 0
-        for entry in raw_files:
-            if not isinstance(entry, dict):
-                continue
-            file_id = str(entry.get("fileId", entry.get("id", "")) or "").strip()
-            if not file_id or file_id in seen_ids:
-                continue
-            seen_ids.add(file_id)
-            sf = ShareFile(
-                file_id=file_id,
-                name=str(entry.get("fileName", entry.get("name", "")) or "").strip(),
-                size_bytes=int(entry.get("fileSize", entry.get("size", 0)) or 0),
-                is_directory=bool(entry.get("isFolder", entry.get("isDir", False))),
-                path=str(entry.get("filePath", entry.get("path", "")) or "").strip(),
-            )
-            result.append(sf)
-            added += 1
+        for is_dir_default, batch in ((True, raw_folders), (False, raw_files)):
+            for entry in batch:
+                if not isinstance(entry, dict):
+                    continue
+                file_id = str(entry.get("fileId", entry.get("id", "")) or "").strip()
+                if not file_id or file_id in seen_ids:
+                    continue
+                seen_ids.add(file_id)
+                name = str(entry.get("fileName", entry.get("name", "")) or "").strip()
+                raw_path = str(entry.get("filePath", entry.get("path", "")) or "").strip()
+                if not raw_path and name:
+                    raw_path = f"{_parent_path}/{name}" if _parent_path else name
+                is_dir = True if is_dir_default else bool(entry.get("isFolder", entry.get("isDir", False)))
+                sf = ShareFile(
+                    file_id=file_id,
+                    name=name,
+                    size_bytes=int(entry.get("fileSize", entry.get("size", 0)) or 0),
+                    is_directory=is_dir,
+                    path=raw_path,
+                )
+                result.append(sf)
+                added += 1
 
         if added <= 0:
             break
         if total_count > 0 and len(seen_ids) >= total_count:
             break
-        if len(raw_files) < 200:
+        if page_items < 200:
             break
         page_num += 1
 
-    # 递归展开文件夹 (最多 2 层)
-    if _depth < 2:
-        for sf in list(result):
-            if sf.is_directory:
-                try:
-                    children = await _list_files(
-                        session,
-                        cookie,
-                        share_id,
-                        share_code=share_code,
-                        access_code=access_code,
-                        folder_id=sf.file_id,
-                        _depth=_depth + 1,
-                    )
-                    # 文件夹本身不保留，直接展开子文件
-                    result.remove(sf)
-                    result.extend(children)
-                except Exception:
-                    pass
+    # 小目录自动递归展开 (最多 2 层)；大目录分享（如 PS3 根目录 194 个游戏目录）交由调用方按需展开目标目录
+    subfolders = [sf for sf in result if sf.is_directory]
+    if _depth < 2 and subfolders and len(subfolders) <= _MAX_AUTO_RECURSE_FOLDERS:
+        for sf in subfolders:
+            try:
+                children = await _list_files(
+                    session,
+                    cookie,
+                    share_id,
+                    share_code=share_code,
+                    access_code=access_code,
+                    folder_id=sf.file_id,
+                    _depth=_depth + 1,
+                    _parent_path=sf.path or sf.name,
+                )
+                # 文件夹本身不保留，直接展开子文件
+                result.remove(sf)
+                result.extend(children)
+            except Exception:
+                pass
 
     return result

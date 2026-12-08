@@ -182,7 +182,7 @@ class EmulatorTests(TempWorkspace):
             if platform == 'md':
                 self.assertIn('bindings {', data); self.assertNotIn('[video]', data)
             elif platform == 'nds':
-                self.assertIn('Joy_Up=257', data); self.assertNotIn('[Input]', data)
+                self.assertIn('Joy_Up=17891585', data); self.assertNotIn('[Input]', data)
             else:
                 cfg = configparser.ConfigParser(); cfg.read_string(data)
                 if platform == 'ps1': self.assertEqual(cfg['Pad1']['LUp'], 'SDL-0/-LeftY')

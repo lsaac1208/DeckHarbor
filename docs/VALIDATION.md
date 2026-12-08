@@ -2,6 +2,7 @@
 
 ## 已完成
 
+- 0.5.3：新增 PS3/FC/MD 下载、分卷去重与 LSFG 防双 `%command%` 回归测试（7 项），模拟器库特性回归（27 项实机 Python 3.14）、前端回归（22 项）、TypeScript 类型检查、单入口生产构建与公开仓库凭据检查全部通过。Steam Deck OLED 实机全量目录核验：PS3 194/194、FC 1,475/1,475、MD 191/191 全部命中；真实天翼云 `download_start` 端到端测试 PS3（单包 `PS3CH001` 与 8 分卷 `PS3CH002`）、FC《敲冰块》、MD《悟空外传》全部成功；全部 10 个模拟器与 31 条快捷方式启动体检通过（`issues=0`）。
 - 0.5.2：107 项 Python 后端回归、22 项前端回归、TypeScript 类型检查、单入口生产构建与公开仓库凭据检查全部通过。Steam Deck OLED（SteamOS 3.9.5 / Decky v3.3.1）实机验证：全部 16 款已安装游戏同时具备竖版 `{appid}p.*` 与 Steam 首页 1 号位横向宽图 `{appid}.*`（16/16，`failed: 0`），通过 `SetCustomArtworkForApp(appid, ..., 3)` 实时推送 `咩咩启示录` / `极速骑行6` / `仁王3` / `塞尔达传说 智慧的再现` / `GT赛车` 宽图生效；`ActionGrid` 修复库内 `DECKHARBOR` 等 2 列按钮组的 2D 手柄方向键导航。
 
 - 0.5.1：107 项 Python 后端回归（含新增 `tests/test_v051_covers.py` 10 项测试覆盖标题清洗、Steam 多 CDN 镜像切换、Libretro `.webp`→`.png` 高速镜像改写、23,428 款离线 Switch 繁简中文索引匹配、`/proxy/steam_grid/{appid}` 越界与加载校验、失效 URL 按需补图与磁盘缓存、已安装游戏批量补图落盘）、22 项前端回归、TypeScript 类型检查、单入口生产构建与公开仓库凭据检查全部通过。Steam Deck OLED（SteamOS 3.9.5 / Decky v3.3.1）实机验证：全部 26 项已安装游戏与模拟器一键补图 **26/26（100%，0 失败）**（含 `塞尔达传说 智慧的再现` 989 KB、`GT赛车` 412 KB、`仁王3` 10 KB 同步写入 Steam `config/grid/`）；实时跨平台 `/proxy/cover` 抢救测试（Switch `十三机兵防卫圈`、PC `饿狼传说` / `电玩人生`、PS1 `最终幻想战略版`、FC `敲冰块`、GBA 旧链改写、Switch 自制 `fortheusers.org`）全部返回 `HTTP 200` 图片，SSRF 与非法 `Host` 保持 `HTTP 400` 拦截。
