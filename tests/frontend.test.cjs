@@ -29,7 +29,8 @@ function harness() {
     }).outputText;
     vm.runInNewContext(code, {
       exports, window, console, CustomEvent: class { constructor(type) { this.type = type; } },
-      require: name => name === '@decky/api' ? { toaster: { toast: payload => calls.push(['toast', payload]) } }
+      require: name => name === 'react' ? { useState: value => [value, () => {}], useEffect() {} }
+        : name === '@decky/api' ? { toaster: { toast: payload => calls.push(['toast', payload]) } }
         : name === './api' ? api : name === './romImport' ? {} : load(name.replace('./', '')),
       setInterval: fn => { const id = ++nextId; intervals.set(id, fn); return id; },
       clearInterval: id => intervals.delete(id),
@@ -236,8 +237,15 @@ test('stopIfIdle clears idle polling and keeps an active download', () => {
   assert.equal(h.intervals.size, 1);
 });
 
-function libraryHarness() {
+function libraryHarness(options = {}) {
   const counts = { after: 0, replace: 0, installed: 0, settings: 0 };
+  const settings = options.settings || { show_freedeck_library_entry: true, library_tab_merge: true };
+  const stored = options.storage || new Map();
+  const localStorage = {
+    getItem: key => stored.has(key) ? stored.get(key) : null,
+    setItem: (key, value) => stored.set(key, String(value)),
+    removeItem: key => stored.delete(key),
+  };
   const intervals = new Map();
   const timeouts = new Map();
   let nextId = 0;
@@ -272,12 +280,14 @@ function libraryHarness() {
   const react = { createElement: () => ({ type: 'node' }) };
   react.default = react;
   const api = {
-    getSettings: async () => { counts.settings++; return { status: 'success', data: { show_freedeck_library_entry: true } }; },
+    getSettings: async () => { counts.settings++; return { status: 'success', data: { ...settings } }; },
+    setSettings: async patch => { Object.assign(settings, patch); return { status: 'success', data: { ...settings } }; },
     installedShortcutAppIds: async () => { counts.installed++; return { status: 'success', data: { appids: [1] } }; },
     logFrontendDiag: async () => ({ status: 'success' }),
   };
   const ui = {
     afterPatch(object, property, handler) {
+      if (options.failPatch) throw new Error(String(options.failPatch));
       counts.after++;
       const original = object[property];
       const wrapped = function (...args) {
@@ -309,7 +319,7 @@ function libraryHarness() {
   }).outputText;
   const exports = {};
   vm.runInNewContext(code, {
-    exports, window, document, console,
+    exports, window, document, console, localStorage,
     require: name => name === 'react' ? react
       : name === '@decky/api' ? deckyApi
       : name === '@decky/ui' ? ui
@@ -321,7 +331,7 @@ function libraryHarness() {
     setTimeout: (fn, delay) => { const id = ++nextId; timeouts.set(id, { fn, delay }); return id; },
     clearTimeout: id => timeouts.delete(id),
   }, { filename: 'libraryTabs.ts' });
-  return { tabs: exports, counts, intervals, timeouts, patches, removed, window, document };
+  return { tabs: exports, counts, intervals, timeouts, patches, removed, window, document, settings, storage: stored };
 }
 
 test('library tabs refresh on startup, visibility and install events without a 10s poll', () => {
@@ -382,4 +392,159 @@ test('library route patch does not stack and stop unpatches it', () => {
   assert.equal(h.timeouts.size, 0);
   assert.equal(h.removed.length, 1);
   assert.equal(h.counts.replace, 1);
+});
+
+async function flush() {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+test('i18n resolves explicit settings, Steam, and navigator locales', async () => {
+  const settings = { ui_language: 'auto' };
+  const listeners = new Map();
+  const window = {
+    addEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      listeners.set(type, (listeners.get(type) || []).filter(entry => entry !== fn));
+    },
+    dispatchEvent(event) {
+      for (const fn of [...(listeners.get(event.type) || [])]) fn(event);
+    },
+  };
+  const code = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src/i18n.ts'), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(code, {
+    exports, window, console,
+    require: name => name === 'react' ? { useState: value => [value, () => {}], useEffect() {} }
+      : name === './api' ? { getSettings: async () => ({ status: 'success', data: { ...settings } }) }
+      : (() => { throw new Error('unexpected require ' + name); })(),
+  }, { filename: 'i18n.ts' });
+  const { resolveLocale, refreshLocale, bindI18nToSettings, getLocale, t } = exports;
+  assert.equal(resolveLocale('en'), 'en');
+  assert.equal(resolveLocale('zh-CN'), 'zh-CN');
+  assert.equal(resolveLocale('EN'), 'en');
+  assert.equal(resolveLocale('zh-TW'), 'zh-CN');
+  assert.equal(resolveLocale('schinese'), 'zh-CN');
+  assert.equal(resolveLocale('fr-FR'), 'en');
+  assert.equal(resolveLocale('auto', { steam: 'schinese', language: 'en-US' }), 'zh-CN');
+  assert.equal(resolveLocale('auto', { steam: 'tchinese' }), 'zh-CN');
+  assert.equal(resolveLocale('auto', { language: 'zh-HK' }), 'zh-CN');
+  assert.equal(resolveLocale('auto', { language: 'en-US' }), 'en');
+  assert.equal(resolveLocale('auto', { language: 'ja-JP' }), 'en');
+  assert.equal(resolveLocale('auto', {}), 'zh-CN');
+  assert.equal(resolveLocale('en', { language: 'zh-CN' }), 'en');
+  settings.ui_language = 'en';
+  await refreshLocale();
+  assert.equal(getLocale(), 'en');
+  assert.equal(t('common.cancel'), 'Cancel');
+  assert.equal(t('playtime.hours', { hours: 1, minutes: 1 }), '1 h 1 min');
+  let updates = 0;
+  const off = bindI18nToSettings(() => { updates += 1; });
+  settings.ui_language = 'zh-CN';
+  window.dispatchEvent({ type: 'newfreedeck-settings-changed', detail: { ui_language: 'zh-CN' } });
+  await flush();
+  assert.equal(getLocale(), 'zh-CN');
+  assert.equal(t('playtime.none'), '尚未记录');
+  assert.equal(updates, 1);
+  off();
+  window.dispatchEvent({ type: 'newfreedeck-settings-changed', detail: { ui_language: 'en' } });
+  await flush();
+  assert.equal(updates, 1);
+  assert.equal(getLocale(), 'zh-CN');
+});
+
+test('toolbox helpers format storage, filter roms, and gate verified updates', () => {
+  const model = harness().load('toolboxModel');
+  assert.equal(model.formatBytes(0), '0 B');
+  assert.equal(model.formatBytes(-4), '0 B');
+  assert.equal(model.formatBytes(1536), '1.5 KB');
+  assert.equal(model.diskUsedRatio(100, 40), 0.6);
+  assert.equal(model.diskUsedRatio(0, 10), 0);
+  assert.equal(model.diskUsedRatio(100, 250), 0);
+  assert.equal(model.orphanHasSaves({ has_saves: true }), true);
+  assert.equal(model.orphanHasSaves({ has_saves: false }), false);
+  assert.deepEqual(model.unimportedRoms([
+    { path: 'a', already_imported: true },
+    { path: 'b', already_imported: false },
+    { path: 'c' },
+  ]).map(rom => rom.path), ['b', 'c']);
+  assert.equal([...model.toggleSelected(['a'], 'b')].join(','), 'a,b');
+  assert.equal([...model.toggleSelected(['a', 'b'], 'a')].join(','), 'b');
+  assert.deepEqual(JSON.parse(JSON.stringify(model.summarizeImports([{ ok: true }, { ok: false }, { ok: true }]))), { ok: 2, fail: 1 });
+  assert.equal(model.updateReady({ has_update: true, asset_url: 'https://example/a', sha256_url: 'https://example/a.sha256', latest_version: '0.5.1' }), true);
+  assert.equal(model.updateReady({ has_update: true, asset_url: 'https://example/a', sha256_url: '', latest_version: '0.5.1' }), false);
+  assert.equal(model.updateReady({ has_update: false, asset_url: 'https://example/a', sha256_url: 'https://example/a.sha256', latest_version: '0.5.1' }), false);
+  assert.equal(model.STORAGE_CLEAN_TARGETS.coverCache, 'cover_cache');
+  assert.equal(model.STORAGE_CLEAN_TARGETS.logs, 'logs');
+  assert.equal(model.STORAGE_CLEAN_TARGETS.orphanedShadercache, 'orphaned_shadercache');
+  assert.equal(model.STORAGE_CLEAN_TARGETS.orphanedCompatdata, 'orphaned_compatdata');
+  assert.equal(model.APP_VERSION, '0.5.0');
+});
+
+test('library tab merge trips on patch errors, persists, and resets only when turned back on', async () => {
+  const h = libraryHarness({ failPatch: 'steam changed' });
+  h.tabs.startLibraryTabManager();
+  await flush();
+  assert.equal(h.tabs.getLibraryTabMergeHealth().tripped, false);
+  h.patches[0].fn({ path: '/library', children: { type() { return null; } } });
+  const health = h.tabs.getLibraryTabMergeHealth();
+  assert.equal(health.tripped, true);
+  assert.equal(health.reason, 'patch-error');
+  assert.equal(health.enabled, false);
+  assert.equal(h.settings.library_tab_merge, false);
+  const attempts = h.counts.after;
+  h.patches[0].fn({ path: '/library', children: { type() { return null; } } });
+  assert.equal(h.counts.after, attempts);
+  const stored = JSON.parse(h.storage.get('deckharbor.libraryTabMerge.v1'));
+  assert.equal(stored.tripped, true);
+  assert.equal(stored.reason, 'patch-error');
+  const reloaded = libraryHarness({ storage: h.storage });
+  reloaded.tabs.startLibraryTabManager();
+  await flush();
+  assert.equal(reloaded.tabs.getLibraryTabMergeHealth().tripped, true);
+  assert.equal(reloaded.patches.length, 0);
+  assert.equal(reloaded.settings.library_tab_merge, false);
+  reloaded.settings.library_tab_merge = true;
+  reloaded.window.dispatchEvent({ type: 'newfreedeck-settings-changed' });
+  await flush();
+  assert.equal(reloaded.tabs.getLibraryTabMergeHealth().tripped, false);
+  assert.equal(reloaded.tabs.getLibraryTabMergeHealth().enabled, true);
+  assert.equal(reloaded.patches.length, 1);
+});
+
+function mountLibraryTabs(h, tabs) {
+  const memoComponent = { type() {
+    const current = h.window.SP_REACT.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher.current;
+    return current.useMemo(() => [tabs, null], []);
+  } };
+  function level2() { return { type: memoComponent }; }
+  function level1() { return { type: level2 }; }
+  const children = { type: level1 };
+  h.patches[0].fn({ path: '/library', children });
+  const ret2 = children.type().type();
+  ret2.type.type();
+}
+
+test('missing AllGames trips the library tab breaker and other splice bails do not', () => {
+  const benign = libraryHarness();
+  benign.tabs.startLibraryTabManager();
+  mountLibraryTabs(benign, 'nope');
+  assert.equal(benign.tabs.getLibraryTabMergeHealth().tripped, false);
+  const broken = libraryHarness();
+  broken.tabs.startLibraryTabManager();
+  mountLibraryTabs(broken, [{ id: 'Installed', title: 'Installed', content: {}, footer: {} }]);
+  const health = broken.tabs.getLibraryTabMergeHealth();
+  assert.equal(health.tripped, true);
+  assert.equal(health.reason, 'splice-bail');
+  assert.match(health.detail, /AllGames/);
+  const attempts = broken.counts.after;
+  broken.patches[0].fn({ path: '/library', children: { type() { return null; } } });
+  assert.equal(broken.counts.after, attempts);
 });

@@ -1,7 +1,8 @@
-import { DialogButton, Dropdown, GamepadButton, Focusable, Toggle, Navigation } from "@decky/ui";
+import { DialogButton, Dropdown, GamepadButton, Focusable, Toggle, Navigation, ConfirmModal as DeckyConfirmModal } from "@decky/ui";
 import type { DialogButtonProps, DropdownProps } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { useI18n } from "./i18n";
 
 // Keep Steam's focus/input controls, own the surrounding layout.
 export function ActionButton({ children, className = "", layout: _layout, ...props }: DialogButtonProps & { layout?: string }) {
@@ -23,22 +24,31 @@ export function PageHeader({ title, subtitle, actions }: { title: string; subtit
   return <header className="nfd-page-header"><div className="nfd-heading"><h1>{title}</h1>{subtitle && <div className="nfd-muted">{subtitle}</div>}</div>{actions && <div className="nfd-header-actions">{actions}</div>}</header>;
 }
 export function PageShell({ children, className = "" }: { children: ReactNode; className?: string }) {
+  const { t } = useI18n();
   return <Focusable className={`nfd-ui nfd-page ${className}`} flow-children="column" onCancel={event => {
     event.preventDefault(); event.stopPropagation(); Navigation.NavigateBack();
-  }} onCancelActionDescription="返回"><UIStyles />{children}</Focusable>;
+  }} onCancelActionDescription={t("common.back")}><UIStyles />{children}</Focusable>;
 }
 export function UIStyles() { return <style>{UI_CSS}</style>; }
+export function ConfirmModal({ strOKButtonText, strCancelButtonText, ...props }: {
+  strTitle?: ReactNode; strDescription?: ReactNode; strOKButtonText?: ReactNode; strCancelButtonText?: ReactNode;
+  onOK?: () => void; onCancel?: () => void; closeModal?: () => void; bOKDisabled?: boolean; bCancelDisabled?: boolean;
+}) {
+  const { t } = useI18n();
+  return <DeckyConfirmModal {...props} strOKButtonText={strOKButtonText ?? t("common.ok")} strCancelButtonText={strCancelButtonText ?? t("common.cancel")} />;
+}
 export function PageTabs({ tabs, activeTab, onShowTab }: { tabs: { id: string; title: string; content: ReactNode }[]; activeTab: string; onShowTab: (id: string) => void }) {
+  const { t } = useI18n();
   const scroll = useRef<HTMLDivElement>(null);
   useEffect(() => { if (scroll.current) scroll.current.scrollTop = 0; }, [activeTab]);
   return <Focusable className="nfd-tabs" flow-children="column" onButtonDown={event => {
       const button = Number(event?.detail?.button);
       if (button !== GamepadButton.BUMPER_LEFT && button !== GamepadButton.BUMPER_RIGHT) return;
-      const current = tabs.findIndex(t => t.id === activeTab);
+      const current = tabs.findIndex(tab => tab.id === activeTab);
       const next = Math.max(0, Math.min(tabs.length - 1, current + (button === GamepadButton.BUMPER_LEFT ? -1 : 1)));
       if (!tabs.length) return;
       onShowTab(tabs[next].id); event.preventDefault(); event.stopPropagation();
-    }} actionDescriptionMap={{ [GamepadButton.BUMPER_LEFT]: "上一页", [GamepadButton.BUMPER_RIGHT]: "下一页" }}>
+    }} actionDescriptionMap={{ [GamepadButton.BUMPER_LEFT]: t("common.prevPage"), [GamepadButton.BUMPER_RIGHT]: t("common.nextPage") }}>
     <Focusable className="nfd-tab-bar" flow-children="row">
       {tabs.map(tab => <ActionButton key={tab.id} className={tab.id === activeTab ? "is-active" : ""} onClick={() => onShowTab(tab.id)}>{tab.title}</ActionButton>)}
     </Focusable>
@@ -99,8 +109,23 @@ export const UI_CSS = `
 .nfd-dashboard{min-width:0}.nfd-dashboard .nfd-page-header{padding-top:6px}
 .nfd-library-filters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:14px 0 22px}
 .nfd-search{max-width:100%;min-width:0}.nfd-search input{width:100%!important;max-width:100%;box-sizing:border-box}
-.nfd-library-items{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:16px}
-.nfd-library-item{padding:18px;background:var(--nfd-panel);border:1px solid var(--nfd-line);border-radius:8px;min-width:0}
+.nfd-library-items{display:flex;flex-direction:column;gap:8px}
+.nfd-library-row{display:flex;align-items:center;gap:12px;padding:10px 12px;background:var(--nfd-panel);border:1px solid var(--nfd-line);border-radius:8px;min-width:0}
+.nfd-library-row .nfd-game-summary{flex:1 1 auto;min-width:0;margin:0;cursor:pointer}
+.nfd-library-row .nfd-game-actions{display:flex;flex-wrap:wrap;gap:6px;width:auto;flex:0 1 420px}
+.nfd-library-row .nfd-game-actions>.nfd-button{width:auto!important;grid-column:auto;min-height:36px}
+.nfd-library-row .nfd-game-cover{width:46px;height:62px}
+.nfd-badge{display:inline-flex;align-items:center;margin-left:6px;padding:0 6px;border-radius:999px;font-size:11px;line-height:1.6;background:#1d3a32;color:#b7f0d0;border:1px solid #3d7a62;vertical-align:middle}
+.nfd-badge.is-warn{background:#3a2a22;color:#ffc9a0;border-color:#8a5a3a}
+.nfd-storage-bar{height:12px;border-radius:999px;background:#243646;overflow:hidden;border:1px solid #314353}
+.nfd-storage-bar>span{display:block;height:100%;background:linear-gradient(90deg,#2f7eae,#8fd0ff)}
+.nfd-kv{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #2a3c4d;min-width:0}
+.nfd-kv span:last-child{flex-shrink:0}
+.nfd-toolbox-list{display:flex;flex-direction:column;gap:8px}
+.nfd-toolbox-item{display:flex;align-items:center;gap:10px;padding:10px 12px;background:#152231;border:1px solid #314353;border-radius:8px;min-width:0}
+.nfd-toolbox-item .nfd-grow{flex:1;min-width:0}
+.nfd-toolbox-item .nfd-button{flex:0 0 auto}
+.nfd-notes{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;padding:12px;background:#121c27;border-radius:8px;border:1px solid #314353}
 .nfd-game-summary{display:flex;gap:14px;min-width:0;align-items:center;margin-bottom:16px}
 .nfd-game-cover{width:64px;height:88px;flex-shrink:0;border-radius:5px;object-fit:cover;background:#293e52;display:grid;place-items:center;font-weight:600;font-size:12px}
 .nfd-game-copy{min-width:0;flex:1}.nfd-game-title{font-size:16px;font-weight:650;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;line-height:1.5;margin-bottom:6px}
@@ -120,7 +145,7 @@ export const UI_CSS = `
 .nfd-qam{padding:8px 12px 20px;width:100%;min-width:0;background:var(--nfd-bg)}
 .nfd-qam .nfd-tab-bar{gap:5px;padding-bottom:12px}.nfd-qam .nfd-tab-bar>.nfd-button{flex:1;padding:8px 4px!important;font-size:12px!important}
 .nfd-qam .nfd-tab-content{overflow:visible;padding:4px 0}.nfd-qam .nfd-page-header{display:block;padding-bottom:14px}.nfd-qam h1{font-size:19px}.nfd-qam .nfd-header-actions{display:grid;grid-template-columns:1fr;gap:8px;margin-top:12px}
-.nfd-qam .nfd-library-filters{grid-template-columns:1fr;gap:10px}.nfd-qam .nfd-library-items{grid-template-columns:minmax(0,1fr)}.nfd-qam .nfd-library-item{padding:12px}.nfd-qam .nfd-game-actions{grid-template-columns:minmax(0,1fr)}.nfd-qam .nfd-game-cover{width:48px;height:68px}.nfd-qam .nfd-game-title{font-size:14px}.nfd-qam .nfd-section{padding:12px}.nfd-qam .nfd-actions{grid-template-columns:minmax(0,1fr)}
+.nfd-qam .nfd-library-filters{grid-template-columns:1fr;gap:10px}.nfd-qam .nfd-library-row{flex-direction:column;align-items:stretch}.nfd-qam .nfd-library-row .nfd-game-actions{display:grid;grid-template-columns:1fr 1fr;flex:none;width:100%}.nfd-qam .nfd-library-row .nfd-game-actions>.nfd-button{width:100%!important}.nfd-qam .nfd-game-cover{width:48px;height:68px}.nfd-qam .nfd-game-title{font-size:14px}.nfd-qam .nfd-section{padding:12px}.nfd-qam .nfd-actions{grid-template-columns:minmax(0,1fr)}
 .nfd-catalog-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 4px 12px;flex-shrink:0}
 .nfd-external-overlay{position:fixed;inset:0;z-index:10000;background:rgba(6,12,20,.96);padding:48px 36px 36px;overflow-y:auto}
 .nfd-external-dialog{max-width:960px;margin:0 auto;display:grid;grid-template-columns:230px minmax(0,1fr);gap:28px;align-items:start}.nfd-external-dialog>div{min-width:0}.nfd-external-cover{width:160px;height:160px;object-fit:contain;margin-bottom:18px}.nfd-external-copy{overflow-wrap:anywhere}.nfd-external-dialog h2{margin-bottom:8px}.nfd-external-copy>.nfd-actions{margin-top:20px}

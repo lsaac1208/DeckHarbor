@@ -1,12 +1,15 @@
 import { useState, useEffect } from "react";
 import { Navigation, Router } from "@decky/ui";
 import { ActionButton, PageTabs, Section, UIStyles } from "./ui";
-import { MY_LIBRARY_ROUTE, EMU_MANAGER_ROUTE, LOGIN_ROUTE, LIBRARY_ROUTE, SETTINGS_ROUTE } from "./routes";
+import { MY_LIBRARY_ROUTE, EMU_MANAGER_ROUTE, LOGIN_ROUTE, LIBRARY_ROUTE, SETTINGS_ROUTE, TOOLBOX_ROUTE } from "./routes";
 import { DownloadStack } from "./library/DownloadStack";
 import { onDownloadChange, getDownloadQueue } from "./downloadStore";
 import { getDownloadPoller } from "./downloadPoller";
 import { useLoginState } from "./loginState";
 import LibraryDashboard from "./LibraryDashboard";
+import { useI18n } from "./i18n";
+import { APP_VERSION } from "./toolboxModel";
+import { useLibraryTabMergeHealth } from "./libraryTabs";
 
 function navigate(path: string) {
   Router.CloseSideMenus?.();
@@ -14,6 +17,8 @@ function navigate(path: string) {
 }
 
 export default function HomePanel() {
+  const { t } = useI18n();
+  const health = useLibraryTabMergeHealth();
   const [tab, setTab] = useState("home");
   const { login, loading } = useLoginState({ validateOnMount: true, refreshOnVisible: true });
   const [queue, setQueue] = useState(getDownloadQueue);
@@ -23,23 +28,26 @@ export default function HomePanel() {
     void poller.resumeAll();
     return () => { poller.stopIfIdle(); };
   }, []);
+  const account = loading ? t("home.checking") : login?.logged_in ? t("home.signedIn", { name: login.account_name || t("settings.unknownAccount") }) : t("home.signedOut");
   return <div className="nfd-ui nfd-qam"><UIStyles />
     <PageTabs activeTab={tab} onShowTab={setTab} tabs={[
-      { id: "home", title: "首页", content: <>
-        <Section title="DeckHarbor"><p className="nfd-muted">{loading ? "正在检查登录状态…" : login?.logged_in ? `已登录：${login.account_name || "天翼云盘"}` : "未登录 · 本地游戏管理可直接使用"}</p>
+      { id: "home", title: t("home.tab"), content: <>
+        <Section title="DeckHarbor"><p className="nfd-muted">{account}</p>
+          {health.tripped && <div role="status" className="nfd-message">{t("qam.mergeTripped", { reason: health.reason || health.detail })}</div>}
           <div className="nfd-actions">
-            <ActionButton className="is-primary" onClick={() => navigate(MY_LIBRARY_ROUTE)}>打开我的游戏</ActionButton>
-            <ActionButton onClick={() => navigate(EMU_MANAGER_ROUTE)}>模拟器中心</ActionButton>
-            <ActionButton onClick={() => navigate(LIBRARY_ROUTE)}>发现游戏</ActionButton>
-            <ActionButton onClick={() => navigate(SETTINGS_ROUTE)}>设置</ActionButton>
-            {!loading && !login?.logged_in && <ActionButton onClick={() => navigate(LOGIN_ROUTE)}>登录天翼云盘</ActionButton>}
+            <ActionButton className="is-primary" onClick={() => navigate(MY_LIBRARY_ROUTE)}>{t("home.myGames")}</ActionButton>
+            <ActionButton className="is-primary" onClick={() => navigate(TOOLBOX_ROUTE)}>{t("home.toolbox")}</ActionButton>
+            <ActionButton onClick={() => navigate(EMU_MANAGER_ROUTE)}>{t("home.emulators")}</ActionButton>
+            <ActionButton onClick={() => navigate(LIBRARY_ROUTE)}>{t("home.discover")}</ActionButton>
+            <ActionButton onClick={() => navigate(SETTINGS_ROUTE)}>{t("home.settings")}</ActionButton>
+            {!loading && !login?.logged_in && <ActionButton onClick={() => navigate(LOGIN_ROUTE)}>{t("home.login")}</ActionButton>}
           </div>
         </Section>
         <DownloadStack tasks={queue} />
-        {!queue.length && <p className="nfd-muted">没有进行中的下载。</p>}
+        {!queue.length && <p className="nfd-muted">{t("home.noDownloads")}</p>}
       </> },
-      { id: "library", title: "我的游戏", content: <LibraryDashboard compact /> },
-      { id: "about", title: "关于", content: <Section title="DeckHarbor"><p>掌机港 · Steam Deck 游戏库与模拟器管理</p><p className="nfd-muted">社区升级版 · 0.4.7</p><p className="nfd-muted">基于 NewFreedeck 升级开发的 Steam Deck 游戏库与模拟器管理插件。</p><p className="nfd-muted">改进 Decky 原生界面、目录加载、游戏来源与模拟器管理。</p><p className="nfd-muted">管理本地游戏、关联模拟器、导入 ROM，并通过 Steam 启动。</p><ActionButton onClick={() => navigate(SETTINGS_ROUTE)}>打开设置</ActionButton></Section> },
+      { id: "library", title: t("home.library"), content: <LibraryDashboard compact /> },
+      { id: "about", title: t("home.about"), content: <Section title="DeckHarbor"><p>{t("about.tagline")}</p><p className="nfd-muted">{t("about.version", { version: APP_VERSION })}</p><p className="nfd-muted">{t("about.body1")}</p><p className="nfd-muted">{t("about.body2")}</p><p className="nfd-muted">{t("about.body3")}</p><ActionButton onClick={() => navigate(SETTINGS_ROUTE)}>{t("home.openSettings")}</ActionButton></Section> },
     ]} />
   </div>;
 }

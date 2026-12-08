@@ -2,6 +2,8 @@
 
 ## 已完成
 
+- 0.5.0：97 项 Python 后端回归（含新增 `tests/test_v050_toolbox.py` 12 组测试覆盖存储顾问越界/孤立检测、模拟器多源探测与 ROM 扫描、本地存档快照创建/滚动清理/原子恢复与回滚、自更新器来源与重定向白名单/SHA-256 校验/原子交换、本地服务 Host 校验与严格 TLS）、22 项前端回归（含双语国际化、掌机管家辅助逻辑与 Steam 库标签熔断自愈测试）、TypeScript 类型检查、单入口生产构建与公开仓库凭据检查全部通过。Steam Deck OLED（SteamOS 3.9.5 / Decky v3.3.1）实机验证：`aria2c` 空载 CPU `0.0%`、恶意 `Host: evil.com` 拦截（HTTP 400）、SSRF 拦截（HTTP 400）、Libretro 404 HTML 拦截（HTTP 502）、真实 SteamOS 文件系统下 4 个 Toolbox 模块全部正常运行（识别 2TB NVMe 与 `GE-Proton11-17-x86_64`、探测 10 项已配置模拟器、21 项已安装游戏存档路径、正常访问 GitHub Releases API）。
+
 - 0.4.7：85 项 Python 后端回归（含新增 `tests/test_backend_refactor.py` 覆盖封面代理 SSRF/404 拦截、百度 OAuth 持久化、云存档原子恢复与越界防护、限时卸载与 mtime 缓存）、18 项前端回归、TypeScript 类型检查、干净单入口构建与公开仓库凭据检查全部通过。Steam Deck OLED（SteamOS 3.9.5 / Decky v3.3.1）实机验证：`aria2c` 空载 CPU 降至 `0.0%`、`/proxy/cover` 拦截 `127.0.0.1:8080`（HTTP 400）与 Libretro 404 HTML（HTTP 502）、通过系统 CA 正常拉取 Steam302 封面（HTTP 200 `image/jpeg`）、后台 10 秒轮询消除。
 
 - 0.4.6：Steam 原生按钮隔离交互回归全部通过（详见 tools/ui-review/result-0.4.6.json），修复前点击未产生请求、修复后一次点击产生一次请求。使用模拟下载 RPC 和直接调用的手柄确认回调，未验证实体手柄或完整游戏下载。真实账号强制校验和一条游戏分享的文件列表解析成功。

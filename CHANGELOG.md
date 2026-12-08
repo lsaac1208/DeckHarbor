@@ -1,5 +1,7 @@
 # 变更记录
 
+- [0.5.0 · 掌机管家（Toolbox）、双语国际化与 Steam Deck OLED 旗舰升级](CHANGELOG-0.5.0.md)
+
 - [0.4.7 · 性能、安全与稳定性系统重构](CHANGELOG-0.4.7.md)
 
 - [0.4.6 · 安装按钮点击修复](CHANGELOG-0.4.6.md)

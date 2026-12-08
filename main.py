@@ -77,10 +77,6 @@ SGDB_API_BASE = "https://www.steamgriddb.com/api/v2"
 DEFAULT_SHORTCUT_COMPAT_TOOL = "proton_experimental"
 LOGIN_CACHE_TTL_SECONDS = 15.0
 
-# SGDB key 被拒后（401 Invalid API key）本进程内不再重试 SGDB——
-# 每次安装都打 4 遍失效 key 纯属浪费，直落到 Steam CDN 层。
-_sgdb_key_rejected = False
-
 # ── JSON 响应辅助 ────────────────────────
 
 def _write_json_cache(path: str, items: list) -> None:
@@ -1150,10 +1146,6 @@ class Plugin(LibraryFeatures, CatalogFeatures):
     async def _main(self):
         decky.logger.info("DeckHarbor _main")
 
-        # ── 全局跳过 SSL 验证（Steam Deck 缺少 CA 证书）──
-        import ssl as _ssl
-        _ssl._create_default_https_context = _ssl._create_unverified_context
-
         sd = _state_dir()
         os.makedirs(sd, exist_ok=True)
 
@@ -1467,7 +1459,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         except ShareNotFoundError as e:
             return _err(str(e))
         except Exception as e:
-            decky.logger.error("resolve_share: %s", e)
+            decky.logger.error("resolve_share failed (%s)", type(e).__name__)
             return _err(str(e))
 
     async def tianyi_fetch_link(self, file_id: str = "", share_id: str = ""):
@@ -1662,7 +1654,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         access_code = str(payload.get("access_code", access_code) if isinstance(payload, dict) else str(access_code or ""))
 
         if not share_url or not file_name:
-            decky.logger.error("download_start: missing params share_url=%s file_name=%s", share_url, file_name)
+            decky.logger.error("download_start: missing share URL or file name")
             return _err("参数不足")
         if not self._ok:
             decky.logger.error("download_start: cloud subsystem not ready")
@@ -1719,10 +1711,10 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 resolved = await self._tianyi.resolve_share(share_url, cred, access_code=access_code)
                 all_files = [f for f in resolved.files if not f.is_directory]
                 if not all_files:
-                    decky.logger.error("download_start: share empty files, share_url=%s", share_url)
+                    decky.logger.error("download_start: multi-disc share contains no files")
                     return _err("分享内没有可下载文件")
             except Exception as e:
-                decky.logger.error("download_start: resolve failed: %s", e)
+                decky.logger.error("download_start: multi-disc share resolution failed (%s)", type(e).__name__)
                 return _err(str(e))
 
             # 匹配所有盘文件
@@ -1750,7 +1742,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     decky.logger.warning("download_start: fetch link failed for %s: %s", disc_name, e)
 
             if not dl_urls:
-                decky.logger.error("download_start: all disc direct links failed, share_url=%s", share_url)
+                decky.logger.error("download_start: all disc direct links failed")
                 return _err("所有盘直链获取失败")
 
             decky.logger.info("download_start: multi-disc, %d/%d files matched, total=%d",
@@ -1800,15 +1792,14 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             )
 
             cred = await self._session_mgr.ensure_valid(self._tianyi)
-            decky.logger.info("download_start: resolving share_url=%s", share_url[:80])
+            decky.logger.info("download_start: resolving share")
             resolved = await self._tianyi.resolve_share(
                 share_url,
                 cred,
                 access_code=access_code,
             )
             if not resolved or not resolved.files:
-                decky.logger.error("download_start: resolve_share returned empty, resolved=%s", resolved)
-                decky.logger.error("download_start: resolve_share empty, share_url=%s access=%s", share_url[:80], access_code)
+                decky.logger.error("download_start: resolve_share returned no files")
                 return _err("分享解析失败")
 
             # ── 文件匹配（install_pipeline 模块化处理）──
@@ -1999,7 +1990,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         except DirectLinkError as e:
             return _err(str(e))
         except Exception as e:
-            decky.logger.error("download_start failed: %s", e)
+            decky.logger.error("download_start failed (%s)", type(e).__name__)
             return _err(str(e))
 
     async def download_poll(self, payload=None, task_id: str = ""):
@@ -2826,9 +2817,8 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     decky.logger.warning("_sgdb: %s failed: %s", key, e)
 
             if pending:
-                # SGDB 部分命中时补全 portrait：grids 端点返回的是 landscape 横版，
-                # 但 Steam Deck 库主页需要竖版封面。缺失则从 panyiwei.xyz cover_url 兜底。
-                if "grid" in pending and cover_url:
+                # A catalog cover can fill a missing grid after a partial SGDB match.
+                if "grid" not in pending and cover_url:
                     try:
                         asset = await self._download_image(cover_url, timeout=15)
                         if asset and asset.get("data"):
@@ -2859,11 +2849,12 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                         decky.logger.warning("_sgdb: Steam CDN %s failed: %s", key, e)
                 if cdn_pending:
                     # Steam CDN 部分命中时同样补全 portrait
-                    if "grid" in cdn_pending and cover_url:
+                    if "grid" not in cdn_pending and cover_url:
                         try:
                             asset = await self._download_image(cover_url, timeout=15)
                             if asset and asset.get("data"):
                                 save_asset("grid", "p", asset["data"], asset.get("format", "png"))
+                                cdn_pending["grid"] = pending["grid"]
                                 decky.logger.info("_sgdb: portrait filled from cover_url for CDN")
                         except Exception as e:
                             decky.logger.warning("_sgdb: portrait fill failed: %s", e)
@@ -2980,25 +2971,32 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         except Exception as e:
             decky.logger.warning("post-install restore failed appid=%s: %s", appid, e)
 
+    async def _sgdb_key(self):
+        if SGDB_API_KEY:
+            return SGDB_API_KEY
+        try:
+            saved = await asyncio.to_thread(self._read_saved_settings, self._settings_path())
+            return str((saved or {}).get("sgdb_api_key") or "").strip()
+        except (OSError, ValueError, AttributeError):
+            return ""
+
     async def _sgdb_search(self, term: str):
         """搜索 SGDB，返回第一个匹配的 game id（失败返回 None）"""
-        global _sgdb_key_rejected
-        import aiohttp, urllib.parse
-        if not SGDB_API_KEY or _sgdb_key_rejected:
+        import aiohttp
+        key = await self._sgdb_key()
+        if not key or key == getattr(self, "_sgdb_rejected_key", None):
             return None
         try:
             url = f"{SGDB_API_BASE}/search/autocomplete/{_url_encode_rfc3986(term)}"
-            headers = {"Authorization": f"Bearer {SGDB_API_KEY}", "Accept": "application/json"}
+            headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
             timeout = aiohttp.ClientTimeout(total=10, connect=5)
             connector = aiohttp.TCPConnector(ssl=_http_ssl_context())
             async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
                 async with session.get(url, headers=headers) as resp:
                     if resp.status == 401:
-                        if not _sgdb_key_rejected:
-                            _sgdb_key_rejected = True
-                            decky.logger.warning(
-                                "SGDB API key rejected (http 401); SGDB layer disabled until plugin reload"
-                            )
+                        if key != getattr(self, "_sgdb_rejected_key", None):
+                            self._sgdb_rejected_key = key
+                            decky.logger.warning("SGDB API key rejected (http 401)")
                         return None
                     if resp.status != 200:
                         body = await resp.text()
@@ -3013,21 +3011,22 @@ class Plugin(LibraryFeatures, CatalogFeatures):
 
     async def _sgdb_fetch_best(self, asset_type: str, game_id):
         """拉取 SGDB 资产列表，返回第一张图片的 URL（失败返回 None）"""
-        global _sgdb_key_rejected
-        import aiohttp, urllib.parse
+        import aiohttp
+        key = await self._sgdb_key()
+        if not key or key == getattr(self, "_sgdb_rejected_key", None):
+            return None
         try:
-            # 不设过滤，拉全部资产，取第一张（SGDB 默认按得分排序）
             url = f"{SGDB_API_BASE}/{asset_type}/game/{game_id}?page=0"
-            headers = {"Authorization": f"Bearer {SGDB_API_KEY}", "Accept": "application/json"}
+            if asset_type == "grids":
+                url += "&dimensions=600x900"
+            headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
             timeout = aiohttp.ClientTimeout(total=10, connect=5)
             connector = aiohttp.TCPConnector(ssl=_http_ssl_context())
             async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
                 async with session.get(url, headers=headers) as resp:
                     if resp.status == 401:
-                        _sgdb_key_rejected = True
-                        decky.logger.warning(
-                            "SGDB API key rejected (http 401); SGDB layer disabled until plugin reload"
-                        )
+                        self._sgdb_rejected_key = key
+                        decky.logger.warning("SGDB API key rejected (http 401)")
                         return None
                     if resp.status != 200:
                         body = await resp.text()
@@ -3580,6 +3579,109 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             "item": play_later_item_to_view(removed),
         })
 
+    # ── 工具箱 ──────
+
+    async def _toolbox_thread(self, operation, *args):
+        try:
+            return _ok(await asyncio.to_thread(operation, *args))
+        except Exception as exc:
+            return {"status": "error", "message": _sanitize_for_socket(str(exc))}
+
+    async def toolbox_storage_overview(self):
+        from storage_advisor import overview
+
+        def report():
+            home = os.environ.get("DECKY_USER_HOME", os.path.expanduser("~"))
+            settings = self._load_settings_dict()
+            return overview(home, _state_dir(), settings.get("download_path"))
+
+        return await self._toolbox_thread(report)
+
+    async def toolbox_storage_clean(self, payload=None):
+        from storage_advisor import clean
+
+        def cleanup():
+            home = os.environ.get("DECKY_USER_HOME", os.path.expanduser("~"))
+            return clean(home, _state_dir(), payload or {})
+
+        return await self._toolbox_thread(cleanup)
+
+    async def toolbox_discover_emulators(self):
+        from emu_discovery import discover
+
+        def inventory():
+            home = os.environ.get("DECKY_USER_HOME", os.path.expanduser("~"))
+            return discover(self._emulator_manager(), home)
+
+        return await self._toolbox_thread(inventory)
+
+    async def toolbox_apply_discovered_emulator(self, payload=None):
+        from emu_discovery import apply
+
+        def configure():
+            home = os.environ.get("DECKY_USER_HOME", os.path.expanduser("~"))
+            return apply(self._emulator_manager(), home, payload)
+
+        try:
+            platform = str((payload or {}).get("platform", ""))
+            async with self._emulator_lock(platform):
+                await self._check_emulator_idle(platform)
+                return await self._toolbox_thread(configure)
+        except Exception as exc:
+            return {"status": "error", "message": _sanitize_for_socket(str(exc))}
+
+    async def toolbox_scan_roms(self, payload=None):
+        from emu_discovery import scan_roms
+
+        def scan():
+            home = os.environ.get("DECKY_USER_HOME", os.path.expanduser("~"))
+            return scan_roms(self._emulator_manager(), home, payload or {})
+
+        return await self._toolbox_thread(scan)
+
+    async def _toolbox_snapshots(self, operation, payload):
+        from save_snapshots import create_snapshot, delete_snapshot, discover_games, list_snapshots, restore_snapshot
+
+        try:
+            payload = payload or {}
+            game_id = payload.get("game_id")
+            if (game_id is not None or operation != "list") and (not isinstance(game_id, str) or not game_id):
+                raise ValueError("game_id is required")
+            state = _state_dir()
+            if operation == "delete":
+                return await self._toolbox_thread(delete_snapshot, state, game_id, payload.get("snapshot_id"))
+            base = await asyncio.to_thread(self._install_base)
+            games = await discover_games(base, game_id, restoring=(operation == "restore"))
+            if operation == "list":
+                return await self._toolbox_thread(list_snapshots, state, games)
+            if operation == "create":
+                return await self._toolbox_thread(create_snapshot, state, games[game_id], payload.get("label", ""))
+            return await self._toolbox_thread(restore_snapshot, state, games[game_id], payload.get("snapshot_id"))
+        except Exception as exc:
+            return {"status": "error", "message": _sanitize_for_socket(str(exc))}
+
+    async def toolbox_save_snapshot_list(self, payload=None):
+        return await self._toolbox_snapshots("list", payload)
+
+    async def toolbox_save_snapshot_create(self, payload=None):
+        return await self._toolbox_snapshots("create", payload)
+
+    async def toolbox_save_snapshot_restore(self, payload=None):
+        return await self._toolbox_snapshots("restore", payload)
+
+    async def toolbox_save_snapshot_delete(self, payload=None):
+        return await self._toolbox_snapshots("delete", payload)
+
+    async def toolbox_check_update(self):
+        from self_updater import check_update
+
+        return await self._toolbox_thread(check_update, _plugin_dir)
+
+    async def toolbox_apply_update(self, payload=None):
+        from self_updater import apply_update
+
+        return await self._toolbox_thread(apply_update, _plugin_dir, payload or {})
+
     # ── 模拟器管理 ──────
 
     async def emulator_list(self):
@@ -3925,6 +4027,9 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             "cloud_save_provider": "",
             "emulator_crt_enabled": True,
             "lsfg_enabled": True,
+            "ui_language": "auto",
+            "library_tab_merge": True,
+            "sgdb_api_key": "",
         }
 
     def _load_settings_dict(self) -> dict:
@@ -4367,7 +4472,8 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             # 网络检查（仅诊断日志，不阻断）
             try:
                 import aiohttp
-                async with aiohttp.ClientSession() as s:
+                from cloud._utils import steamos_ssl_context
+                async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=steamos_ssl_context())) as s:
                     async with s.get("https://cloud.189.cn", timeout=aiohttp.ClientTimeout(total=5)) as _:
                         pass
                 decky.logger.info("cloud_save netcheck ok (launch)")
@@ -4472,7 +4578,8 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             # 网络检查（仅诊断日志，不阻断：误判 offline 会阻断自动上传）
             try:
                 import aiohttp
-                async with aiohttp.ClientSession() as s:
+                from cloud._utils import steamos_ssl_context
+                async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=steamos_ssl_context())) as s:
                     async with s.get("https://cloud.189.cn", timeout=aiohttp.ClientTimeout(total=5)) as _:
                         pass
                 decky.logger.info("cloud_save netcheck ok")

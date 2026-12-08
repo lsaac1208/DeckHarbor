@@ -88,8 +88,9 @@ async def _api_post(endpoint: str, params: dict, cookie: str = "",
     if cookie:
         headers["Cookie"] = cookie
 
+    from cloud._utils import steamos_ssl_context
     timeout = aiohttp.ClientTimeout(total=20)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with aiohttp.ClientSession(timeout=timeout, connector=aiohttp.TCPConnector(ssl=steamos_ssl_context())) as session:
         async with session.post(url, data=params, headers=headers) as resp:
             text = await resp.text()
             if resp.status >= 400:

@@ -138,7 +138,7 @@ class CatalogSources:
         async with self.network_limit:
             timeout = aiohttp.ClientTimeout(total=7, connect=3)
             connector = aiohttp.TCPConnector(ssl=ssl_ctx) if ssl_ctx is not None else None
-            async with aiohttp.ClientSession(connector=connector, timeout=timeout, headers={'User-Agent': 'DeckHarbor/0.4.7'}) as session:
+            async with aiohttp.ClientSession(connector=connector, timeout=timeout, headers={'User-Agent': 'DeckHarbor/0.5.0'}) as session:
                 async with session.get(url) as response:
                     response.raise_for_status()
                     chunks = bytearray()

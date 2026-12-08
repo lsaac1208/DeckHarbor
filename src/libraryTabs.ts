@@ -1,5 +1,5 @@
 import QuickAccessEntry from "./QuickAccessEntry";
-import { getSettings } from "./api";
+import { getSettings, setSettings } from "./api";
 /* ═══════════════════════════════════════════
    NewFreedeck — Steam 库标签注入（游戏模式 / 库页面）
 
@@ -26,19 +26,156 @@ import { getSettings } from "./api";
 
 import { routerHook } from "@decky/api";
 import { afterPatch, replacePatch, wrapReactType, findInReactTree, gamepadTabbedPageClasses, type Patch } from "@decky/ui";
-import React, { ReactElement } from "react";
+import React, { ReactElement, useEffect, useState } from "react";
 import { installedShortcutAppIds, logFrontendDiag } from "./api";
 
 let showLibraryEntry = true;
 
-async function refreshLibrarySettings() {
+export type LibraryTabMergeHealth = {
+  enabled: boolean;
+  tripped: boolean;
+  reason: string;
+  detail: string;
+};
+
+const MERGE_STORAGE_KEY = "deckharbor.libraryTabMerge.v1";
+const healthState = { setting: true, tripped: false, reason: "", detail: "" };
+let managerStarted = false;
+let disposePatch: (() => void) | null = null;
+let settingsSeen = false;
+let appliedSetting = true;
+let refreshEpoch = 0;
+
+export function getLibraryTabMergeHealth(): LibraryTabMergeHealth {
+  return {
+    enabled: healthState.setting && !healthState.tripped,
+    tripped: healthState.tripped,
+    reason: healthState.reason,
+    detail: healthState.detail,
+  };
+}
+
+function emitHealth(): void {
+  try {
+    const detail = getLibraryTabMergeHealth();
+    const event = typeof CustomEvent === "function"
+      ? new CustomEvent("newfreedeck-library-tabs-health", { detail })
+      : { type: "newfreedeck-library-tabs-health", detail };
+    window.dispatchEvent(event as Event);
+  } catch { /* non-browser tests */ }
+}
+
+function persistHealth(): void {
+  try {
+    globalThis.localStorage?.setItem(MERGE_STORAGE_KEY, JSON.stringify({
+      tripped: healthState.tripped,
+      reason: healthState.reason,
+      detail: healthState.detail,
+    }));
+  } catch { /* private mode or quota */ }
+}
+
+function loadPersistedTrip(): void {
+  try {
+    const raw = globalThis.localStorage?.getItem(MERGE_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as { tripped?: boolean; reason?: string; detail?: string };
+    if (!parsed?.tripped) return;
+    healthState.tripped = true;
+    healthState.reason = String(parsed.reason || "splice-bail");
+    healthState.detail = String(parsed.detail || "");
+    healthState.setting = false;
+    appliedSetting = false;
+    settingsSeen = true;
+  } catch { /* ignore unreadable storage */ }
+}
+
+function shouldMerge(): boolean {
+  return healthState.setting && !healthState.tripped;
+}
+
+function ensurePatch(): void {
+  if (!managerStarted || disposePatch || !shouldMerge()) return;
+  disposePatch = applyLibraryPatch();
+}
+
+function suspendPatch(): void {
+  disposePatch?.();
+  disposePatch = null;
+}
+
+function tripLibraryTabMerge(reason: "patch-error" | "splice-bail", detail: string): void {
+  if (healthState.tripped) return;
+  refreshEpoch += 1;
+  healthState.tripped = true;
+  healthState.reason = reason;
+  healthState.detail = detail;
+  healthState.setting = false;
+  appliedSetting = false;
+  settingsSeen = true;
+  persistHealth();
+  emitHealth();
+  try { void Promise.resolve(setSettings({ library_tab_merge: false })).catch(() => {}); } catch { /* settings unavailable */ }
+}
+
+function syncMergeSetting(requested: boolean, fromEvent: boolean): void {
+  const previous = settingsSeen ? appliedSetting : null;
+  settingsSeen = true;
+  if (healthState.tripped) {
+    if (fromEvent && previous === false && requested) {
+      healthState.setting = true;
+      healthState.tripped = false;
+      healthState.reason = "";
+      healthState.detail = "";
+      appliedSetting = true;
+      persistHealth();
+      emitHealth();
+      ensurePatch();
+      return;
+    }
+    healthState.setting = false;
+    appliedSetting = false;
+    if (!fromEvent && requested) {
+      try { void Promise.resolve(setSettings({ library_tab_merge: false })).catch(() => {}); } catch { /* ignore */ }
+    }
+    return;
+  }
+  appliedSetting = requested;
+  healthState.setting = requested;
+  if (requested) ensurePatch();
+  else suspendPatch();
+  emitHealth();
+}
+
+export function useLibraryTabMergeHealth(): LibraryTabMergeHealth {
+  const [health, setHealth] = useState(getLibraryTabMergeHealth);
+  useEffect(() => {
+    const sync = () => setHealth(getLibraryTabMergeHealth());
+    window.addEventListener("newfreedeck-library-tabs-health", sync);
+    window.addEventListener("newfreedeck-settings-changed", sync);
+    return () => {
+      window.removeEventListener("newfreedeck-library-tabs-health", sync);
+      window.removeEventListener("newfreedeck-settings-changed", sync);
+    };
+  }, []);
+  return health;
+}
+
+async function refreshLibrarySettings(fromEvent = false) {
+  const epoch = refreshEpoch;
   try {
     const r = await getSettings();
+    if (epoch !== refreshEpoch) return;
     if (r.status === "success" && r.data) {
       const next = r.data.show_freedeck_library_entry !== false;
       if (next !== showLibraryEntry) { showLibraryEntry = next; bumpInstalledVersion(); }
+      syncMergeSetting(r.data.library_tab_merge !== false, fromEvent);
     }
   } catch { /* preserve last known preference */ }
+}
+
+function onSettingsChanged(): void {
+  void refreshLibrarySettings(true);
 }
 
 const NON_STEAM_APP_TYPE = 1073741824; // 0x40000000
@@ -412,6 +549,7 @@ function resolveAppFilter(deps: unknown[]): SteamAppFilter | undefined {
 }
 
 function spliceTabs(result: unknown, deps: unknown[]): unknown {
+  if (healthState.tripped || !healthState.setting) return result;
   if (!Array.isArray(result)) {
     logBailOnce("result is not an array", result);
     return result;
@@ -432,6 +570,7 @@ function spliceTabs(result: unknown, deps: unknown[]): unknown {
   const template = shape.tabs.find((t) => t.id === "AllGames");
   if (!template) {
     logBailOnce("no AllGames template tab in", shape.tabs.map((t) => t.id));
+    tripLibraryTabMerge("splice-bail", "no AllGames template tab");
     return result;
   }
   const TabAppGrid =
@@ -542,6 +681,7 @@ function applyLibraryPatch(): () => void {
 
   const patch = (rawProps: unknown): unknown => {
     if (disposed) return rawProps;
+    if (healthState.tripped || !healthState.setting) return rawProps;
     const props = rawProps as LibraryRouteProps;
     const child = props?.children;
     if (!child?.type) return rawProps;
@@ -617,6 +757,7 @@ function applyLibraryPatch(): () => void {
       const message = e instanceof Error ? e.message : String(e);
       console.error("[NewFreedeck] library patch failed", e);
       diag("patch-error", { message });
+      tripLibraryTabMerge("patch-error", message);
     }
     return rawProps;
   };
@@ -637,7 +778,6 @@ function applyLibraryPatch(): () => void {
 
 const INSTALLED_FALLBACK_MS = 60_000;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
-let disposePatch: (() => void) | null = null;
 
 function onInstallStateEvent(): void {
   void refreshInstalledAppIds();
@@ -669,11 +809,13 @@ function ensureFallbackPolling(): void {
 
 /** 插件入口调用：挂载库 tab 补丁，并在启动、安装变化和重新可见时刷新。 */
 export function startLibraryTabManager(): void {
-  if (disposePatch) return;
-  disposePatch = applyLibraryPatch();
+  if (managerStarted) return;
+  managerStarted = true;
+  loadPersistedTrip();
+  if (shouldMerge()) disposePatch = applyLibraryPatch();
   void refreshInstalledAppIds();
-  void refreshLibrarySettings();
-  window.addEventListener("newfreedeck-settings-changed", refreshLibrarySettings);
+  void refreshLibrarySettings(false);
+  window.addEventListener("newfreedeck-settings-changed", onSettingsChanged);
   window.addEventListener("newfreedeck-installed-changed", onInstallStateEvent);
   document.addEventListener("visibilitychange", onLibraryVisibility);
   ensureFallbackPolling();
@@ -681,6 +823,7 @@ export function startLibraryTabManager(): void {
 }
 
 export function stopLibraryTabManager(): void {
+  managerStarted = false;
   disposePatch?.();
   disposePatch = null;
   if (pollTimer !== null) {
@@ -689,6 +832,6 @@ export function stopLibraryTabManager(): void {
   }
   resetHydrationRetry();
   window.removeEventListener("newfreedeck-installed-changed", onInstallStateEvent);
-  window.removeEventListener("newfreedeck-settings-changed", refreshLibrarySettings);
+  window.removeEventListener("newfreedeck-settings-changed", onSettingsChanged);
   document.removeEventListener("visibilitychange", onLibraryVisibility);
 }

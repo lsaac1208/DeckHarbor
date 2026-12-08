@@ -20,7 +20,6 @@ import os
 import re
 import secrets
 import socket
-import ssl
 import tempfile
 import time
 from collections import OrderedDict
@@ -30,6 +29,8 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 from yarl import URL
+
+from cloud._utils import steamos_ssl_context
 
 _LOGGER = logging.getLogger("NewFreedeck")
 _COVER_MAX_BYTES = 5 * 1024 * 1024
@@ -47,11 +48,12 @@ _COVER_SUFFIXES = (
 )
 
 
-def _system_ssl_context() -> ssl.SSLContext:
-    for ca in ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"):
-        if os.path.isfile(ca):
-            return ssl.create_default_context(cafile=ca)
-    return ssl.create_default_context()
+@web.middleware
+async def _loopback_host(request, handler):
+    hosts = request.headers.getall("Host", ())
+    if len(hosts) != 1 or hosts[0].lower() not in {"127.0.0.1:20065", "localhost:20065"}:
+        raise web.HTTPBadRequest(text="Invalid Host header")
+    return await handler(request)
 
 
 def _validate_cover_url(raw: str) -> URL:
@@ -284,7 +286,7 @@ class TianyiHttpRoutes:
             self._cover_resolver = _CoverResolver()
             connector = aiohttp.TCPConnector(
                 resolver=self._cover_resolver,
-                ssl=_system_ssl_context(),
+                ssl=steamos_ssl_context(),
                 limit=20,
                 limit_per_host=8,
                 ttl_dns_cache=300,
@@ -308,6 +310,7 @@ class TianyiHttpRoutes:
 
     def setup(self, app: web.Application) -> None:
         """注册所有路由到 aiohttp app。"""
+        app.middlewares.append(_loopback_host)
         app.router.add_get("/login_bridge.html", self._handle_login_bridge)
         app.router.add_get("/login_bridge.js", self._handle_login_bridge_js)
         app.router.add_post("/api/tianyi/login/check", self._handle_login_check)

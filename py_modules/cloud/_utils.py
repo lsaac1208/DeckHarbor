@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ssl
+from pathlib import Path
 from typing import Any
 
 
@@ -51,13 +52,13 @@ def parse_json_like(text: str) -> dict:
         return {}
 
 
-def steamos_ssl_context() -> ssl.SSLContext:
-    """创建兼容 SteamOS 的 SSL 上下文。
+def system_ca_bundle() -> str | None:
+    for path in ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"):
+        if Path(path).is_file():
+            return path
+    return None
 
-    FIXME: SteamOS 系统证书链有时不完整，这里禁用了主机名验证。
-           长期方案应在插件安装时补全 CA 证书，或仅在连接失败时回退到不安全模式。
-    """
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+
+def steamos_ssl_context() -> ssl.SSLContext:
+    """Use the SteamOS system trust store with hostname verification enabled."""
+    return ssl.create_default_context(cafile=system_ca_bundle())

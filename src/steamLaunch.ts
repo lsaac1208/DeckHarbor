@@ -1,4 +1,4 @@
-import { libraryCommitImport, libraryLinkShortcut, libraryLaunchInfo } from "./api";
+import { libraryCommitImport, libraryLinkShortcut, libraryLaunchInfo, libraryPrepareRom } from "./api";
 import type { ApiResponse, LaunchInfo } from "./api";
 
 export function requireData<T>(result: ApiResponse<T>): T {
@@ -56,6 +56,13 @@ export async function runShortcut(appid: number): Promise<void> {
   if (typeof apps?.RunGame === "function") await apps.RunGame(String(gameId), "", -1, 100);
   else if (typeof apps?.RunApp === "function") await apps.RunApp(appid >>> 0, "", "");
   else throw new Error("Steam 启动接口不可用，请从 Steam 库中启动");
+}
+
+export async function importRomToSteam(platform: string, romPath: string): Promise<LaunchInfo> {
+  const prepared = requireData(await libraryPrepareRom({ platform, path: romPath }));
+  await ensureShortcut(prepared);
+  announceLibraryChange();
+  return prepared;
 }
 
 export async function launchLibraryGame(gameId: string): Promise<void> {

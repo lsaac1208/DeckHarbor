@@ -12,7 +12,8 @@ import QrLoginPage from "./QrLoginPage";
 import LibraryPage from "./LibraryPage";
 import SettingsPage from "./SettingsPage";
 import EmuManagerPage from "./EmuManagerPage";
-import { HOME_ROUTE, LOGIN_ROUTE, LIBRARY_ROUTE, SETTINGS_ROUTE, EMU_MANAGER_ROUTE } from "./routes";
+import ToolboxPage from "./ToolboxPage";
+import { HOME_ROUTE, LOGIN_ROUTE, LIBRARY_ROUTE, SETTINGS_ROUTE, EMU_MANAGER_ROUTE, TOOLBOX_ROUTE } from "./routes";
 import { startLibraryTabManager, stopLibraryTabManager } from "./libraryTabs";
 
 /* ── 插件入口 ──────────────────────────── */
@@ -37,6 +38,7 @@ export default definePlugin(() => {
   for (const platform of EMULATOR_PLATFORMS) routerHook.addRoute(platformLibraryRoute(platform), () => <LibraryPage initialPlatform={platform} />);
   routerHook.addRoute(SETTINGS_ROUTE, SettingsPage);
   routerHook.addRoute(EMU_MANAGER_ROUTE, EmuManagerPage);
+  routerHook.addRoute(TOOLBOX_ROUTE, ToolboxPage);
 
   return {
     name: "DeckHarbor",
@@ -53,6 +55,7 @@ export default definePlugin(() => {
       for (const platform of EMULATOR_PLATFORMS) routerHook.removeRoute(platformLibraryRoute(platform));
       routerHook.removeRoute(SETTINGS_ROUTE);
       routerHook.removeRoute(EMU_MANAGER_ROUTE);
+      routerHook.removeRoute(TOOLBOX_ROUTE);
     },
   };
 });

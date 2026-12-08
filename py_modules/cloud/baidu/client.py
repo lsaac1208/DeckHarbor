@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlparse
 import aiohttp
 from yarl import URL
 
+from cloud._utils import steamos_ssl_context, system_ca_bundle
 from cloud.models import ShareFile, ShareInfo as ResolvedShare
 
 
@@ -57,74 +58,14 @@ _UA = (
 
 BAIDU_CLIENT_REV = "2026-03-06.5"
 
-_CA_CANDIDATE_FILES = (
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/cert.pem",
-    "/etc/openssl/certs/ca-certificates.crt",
-)
-
-
 def _build_ssl_context() -> Tuple[ssl.SSLContext, Dict[str, Any]]:
-    """为百度相关请求构建 TLS 上下文（显式指定 CA bundle，兼容 Decky Python）。"""
-    diagnostics: Dict[str, Any] = {
+    bundle = system_ca_bundle()
+    return steamos_ssl_context(), {
         "mode": "verify",
-        "selected_ca_file": "",
-        "candidate_ca_files": [],
+        "selected_ca_file": bundle or "system_default",
+        "candidate_ca_files": [bundle] if bundle else [],
         "candidate_errors": [],
     }
-
-    env_cert_file = str(os.environ.get("SSL_CERT_FILE", "") or "").strip()
-    candidates: List[str] = []
-    if env_cert_file:
-        candidates.append(env_cert_file)
-    candidates.extend(list(_CA_CANDIDATE_FILES))
-
-    try:
-        import certifi  # type: ignore
-
-        certifi_path = str(certifi.where() or "").strip()
-        if certifi_path:
-            candidates.append(certifi_path)
-    except Exception:
-        pass
-
-    dedup_candidates: List[str] = []
-    seen = set()
-    for raw in candidates:
-        path = os.path.realpath(os.path.expanduser(str(raw).strip()))
-        if not path or path in seen:
-            continue
-        seen.add(path)
-        dedup_candidates.append(path)
-
-    diagnostics["candidate_ca_files"] = dedup_candidates
-    for path in dedup_candidates:
-        if not os.path.isfile(path):
-            continue
-        try:
-            # 注意：直接使用 create_default_context(cafile=...) 在部分环境会触发
-            # Baidu 侧 405（疑似 WAF/TLS 指纹相关）。改为先创建默认上下文再 load_verify_locations，
-            # 兼顾证书可用性与兼容性。
-            context = ssl.create_default_context()
-            context.load_verify_locations(cafile=path)
-            diagnostics["selected_ca_file"] = path
-            return context, diagnostics
-        except Exception as exc:
-            diagnostics["candidate_errors"].append({"path": path, "error": str(exc)})
-
-    context = ssl.create_default_context()
-    diagnostics["selected_ca_file"] = "system_default"
-
-    # 仅用于紧急排障，默认不关闭校验。
-    insecure_flag = str(os.environ.get("FREEDECK_BAIDU_INSECURE_TLS", "") or "").strip().lower()
-    if insecure_flag in {"1", "true", "yes"}:
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        diagnostics["mode"] = "insecure"
-        diagnostics["selected_ca_file"] = "insecure_env_override"
-
-    return context, diagnostics
 
 
 def _extract_pwd_from_url(share_url: str) -> str:

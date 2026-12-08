@@ -111,7 +111,8 @@ def fetch_emulator_sources(force: bool = False) -> Dict[str, Dict[str, Any]]:
             "Accept": "application/json, */*",
             "User-Agent": "Mozilla/5.0 (NewFreedeck/1.0)",
         })
-        with _req.urlopen(req, timeout=max(3, EMU_HTTP_TIMEOUT)) as resp:
+        from cloud._utils import steamos_ssl_context
+        with _req.urlopen(req, timeout=max(3, EMU_HTTP_TIMEOUT), context=steamos_ssl_context()) as resp:
             raw = resp.read()
             raw_data = json.loads(raw.decode("utf-8", errors="replace"))
     except Exception:

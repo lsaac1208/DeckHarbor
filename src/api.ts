@@ -82,6 +82,15 @@ export type SettingsData = {
   // 云存档
   cloud_save_auto_upload: boolean;
   cloud_save_provider: string;
+  ui_language: "auto" | "zh-CN" | "en";
+  library_tab_merge: boolean;
+  sgdb_api_key: string;
+};
+
+export type ApiResult<T> = {
+  status: "success" | "error";
+  data?: T;
+  message?: string;
 };
 
 export type CatalogVersion = { date?: string; csv_path?: string };
@@ -427,3 +436,65 @@ export const emulatorRemove = callable<[{ platform: string }], ApiResponse<{ ok:
 export const emulatorPrepareShortcut = callable<[{ platform: string }], ApiResponse<LaunchInfo>>("emulator_prepare_shortcut");
 
 export const emulatorImportFirmware = callable<[{ platform: string; path: string }], ApiResponse<{ ok: boolean; message: string }>>("emulator_import_firmware");
+
+/* ── 掌机管家 Toolbox ───────────────────── */
+
+export type StorageOrphanCompat = { appid: string | number; size_bytes: number; has_saves: boolean; path: string };
+export type StorageOrphanShader = { appid: string | number; size_bytes: number; path: string };
+export type StorageProton = { name: string; path: string; is_ge: boolean; size_bytes: number };
+export type StorageOverview = {
+  disk_total_bytes: number;
+  disk_free_bytes: number;
+  deckharbor_cache_bytes: number;
+  deckharbor_downloads_bytes: number;
+  deckharbor_snapshots_bytes: number;
+  deckharbor_logs_bytes: number;
+  steam_shadercache_bytes: number;
+  steam_compatdata_bytes: number;
+  orphaned_compatdata: StorageOrphanCompat[];
+  orphaned_shadercache: StorageOrphanShader[];
+  protons: StorageProton[];
+};
+export type StorageCleanResult = { freed_bytes: number; cleaned: string[]; skipped: string[] };
+export type DiscoveredEmulator = {
+  platform: string;
+  name: string;
+  source: string;
+  executable: string;
+  launch_args?: string;
+  rom_dirs: string[];
+  already_configured: boolean;
+};
+export type DiscoveredRom = {
+  platform: string;
+  title: string;
+  path: string;
+  size_bytes: number;
+  ext: string;
+  already_imported: boolean;
+};
+export type SaveSnapshot = { snapshot_id: string; created_at: string; label: string; size_bytes: number; file_count: number };
+export type SaveSnapshotGame = { game_id: string; title: string; platform: string; save_paths: string[]; snapshots: SaveSnapshot[] };
+export type ToolboxUpdate = {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  asset_url: string;
+  sha256_url: string;
+  asset_size: number;
+};
+
+export const toolboxStorageOverview = callable<[], ApiResult<StorageOverview>>("toolbox_storage_overview");
+export const toolboxStorageClean = callable<[{ targets: string[]; orphan_appids?: string[] }], ApiResult<StorageCleanResult>>("toolbox_storage_clean");
+export const toolboxDiscoverEmulators = callable<[], ApiResult<{ emulators: DiscoveredEmulator[] }>>("toolbox_discover_emulators");
+export const toolboxApplyDiscoveredEmulator = callable<[{ platform: string; executable: string; rom_dir?: string }], ApiResult<{ platform: string; configured: boolean }>>("toolbox_apply_discovered_emulator");
+export const toolboxScanRoms = callable<[{ platform?: string; limit?: number }?], ApiResult<{ roms: DiscoveredRom[]; scanned_dirs: string[] }>>("toolbox_scan_roms");
+export const toolboxSaveSnapshotList = callable<[{ game_id?: string }?], ApiResult<{ games: SaveSnapshotGame[] }>>("toolbox_save_snapshot_list");
+export const toolboxSaveSnapshotCreate = callable<[{ game_id: string; label?: string }], ApiResult<SaveSnapshot>>("toolbox_save_snapshot_create");
+export const toolboxSaveSnapshotRestore = callable<[{ game_id: string; snapshot_id: string }], ApiResult<{ restored_files: number; backup_snapshot_id: string }>>("toolbox_save_snapshot_restore");
+export const toolboxSaveSnapshotDelete = callable<[{ game_id: string; snapshot_id: string }], ApiResult<{ deleted: boolean }>>("toolbox_save_snapshot_delete");
+export const toolboxCheckUpdate = callable<[], ApiResult<ToolboxUpdate>>("toolbox_check_update");
+export const toolboxApplyUpdate = callable<[{ asset_url: string; sha256_url: string; expected_version: string }], ApiResult<{ updated: boolean; version: string; backup_path: string; needs_reload: boolean }>>("toolbox_apply_update");
