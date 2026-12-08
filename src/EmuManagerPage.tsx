@@ -1,4 +1,4 @@
-import { ActionButton as ButtonItem, SelectField as DropdownItem, PageShell, PageHeader, Section, UIStyles, ConfirmModal } from "./ui";
+import { ActionButton as ButtonItem, ActionGrid, SelectField as DropdownItem, PageShell, PageHeader, Section, UIStyles, ConfirmModal } from "./ui";
 import { SteamSpinner, Navigation, showModal } from "@decky/ui";
 import { openFilePicker, FileSelectionType, toaster } from "@decky/api";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -91,7 +91,7 @@ export function EmulatorWorkspace() {
           <img src={`http://127.0.0.1:20065/emulator_icons/${emu.icon}`} alt="" style={{ width: 72, height: 64, objectFit: "contain" }} />
           <div><strong style={{ fontSize: 20 }}>{emu.name} / {emu.adapter}</strong><div>{emu.installed ? (emu.external ? t("emu.linked") : t("emu.installed")) : t("emu.missing")}</div><div style={{ fontSize: 12, color: "#9fb2c5", overflowWrap: "anywhere" }}>{emu.executable || emu.install_dir}</div></div>
         </div>
-        <div className="nfd-emulator-columns"><div><Section title={t("emu.manage")}><div className="nfd-actions">
+        <div className="nfd-emulator-columns"><div><Section title={t("emu.manage")}><ActionGrid>
           <ButtonItem disabled={busy || installing || emu.installed} onClick={() => void act(async () => {
             const result = requireData(await emulatorDownload({ platform }));
             upsertDownload(result as unknown as DownloadTask); getDownloadPoller().addTask(result.task_id);
@@ -124,7 +124,7 @@ export function EmulatorWorkspace() {
             announceLibraryChange(); return result.message + (result.backup ? `：${result.backup}` : "");
           })}>{emu.external ? t("emu.unlink") : t("emu.remove")}</ButtonItem>
           <ButtonItem onClick={() => Navigation.Navigate(platformLibraryRoute(platform))}>{t("emu.browse")}</ButtonItem>
-        </div>
+        </ActionGrid>
         </Section>
         {task && <div role="status" style={{ padding: 12, background: "#17283a", marginTop: 12 }}>{taskText(task)}</div>}
         {message && <div role="status" style={{ padding: 12, background: "#243143", marginTop: 12, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{message}</div>}

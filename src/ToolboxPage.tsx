@@ -12,7 +12,7 @@ import { importRomToSteam, requireData } from "./steamLaunch";
 import {
   APP_VERSION, STORAGE_CLEAN_TARGETS, diskUsedRatio, formatBytes, orphanHasSaves, summarizeImports, toggleSelected, unimportedRoms, updateReady,
 } from "./toolboxModel";
-import { ActionButton, ConfirmModal, PageHeader, PageShell, PageTabs, Section } from "./ui";
+import { ActionButton, ActionGrid, ConfirmModal, PageHeader, PageShell, PageTabs, Section } from "./ui";
 
 function confirmChoice(title: string, description: string, ok: string, cancel: string, action: () => void) {
   const modal = showModal(<ConfirmModal strTitle={title} strDescription={description} strOKButtonText={ok} strCancelButtonText={cancel}
@@ -108,12 +108,12 @@ function StorageTab() {
       <SizeRow label={t("toolbox.logs")} bytes={overview?.deckharbor_logs_bytes} />
       <SizeRow label={t("toolbox.shader")} bytes={overview?.steam_shadercache_bytes} />
       <SizeRow label={t("toolbox.compat")} bytes={overview?.steam_compatdata_bytes} />
-      <div className="nfd-actions">
+      <ActionGrid>
         <ActionButton disabled={!!busy} onClick={() => void repairCovers()}>{busy === "covers" ? t("toolbox.working") : t("toolbox.repairCovers")}</ActionButton>
         <ActionButton disabled={!!busy} onClick={() => void clean([STORAGE_CLEAN_TARGETS.coverCache])}>{t("toolbox.cleanCache")}</ActionButton>
         <ActionButton disabled={!!busy} onClick={() => void clean([STORAGE_CLEAN_TARGETS.logs])}>{t("toolbox.cleanLogs")}</ActionButton>
         <ActionButton disabled={!!busy || !orphanShaders.length} onClick={() => void clean([STORAGE_CLEAN_TARGETS.orphanedShadercache], orphanShaders.map(o => String(o.appid)))}>{t("toolbox.cleanShader")}{orphanShaders.length ? ` (${orphanShaders.length})` : ""}</ActionButton>
-      </div>
+      </ActionGrid>
     </Section>
     <Section title={t("toolbox.orphans")}>
       {!orphans.length && <p className="nfd-muted">{t("toolbox.noOrphans")}</p>}
@@ -204,10 +204,10 @@ function RadarTab() {
   return <div>
     {message && <div role="status" className="nfd-message">{message}</div>}
     <Section title={t("toolbox.tab.radar")}>
-      <div className="nfd-actions">
+      <ActionGrid>
         <ActionButton className="is-primary" disabled={!!busy} onClick={() => void scanEmulators()}>{busy === "emus" ? t("toolbox.scanning") : t("toolbox.scanEmus")}</ActionButton>
         <ActionButton disabled={!!busy} onClick={() => void scanRoms()}>{busy === "roms" ? t("toolbox.scanning") : t("toolbox.scanRoms")}</ActionButton>
-      </div>
+      </ActionGrid>
     </Section>
     {emulators && <Section title={t("toolbox.scanEmus")}>
       {!emulators.length && <p className="nfd-muted">{t("toolbox.noEmus")}</p>}
@@ -226,11 +226,11 @@ function RadarTab() {
     {roms && <Section title={t("toolbox.scanRoms")}>
       {!!dirs.length && <p className="nfd-muted">{dirs.join(" · ")}</p>}
       {!roms.length && <p className="nfd-muted">{t("toolbox.noRoms")}</p>}
-      <div className="nfd-actions">
+      <ActionGrid>
         <ActionButton disabled={!fresh.length} onClick={() => setSelected(fresh.map(rom => rom.path))}>{t("toolbox.selectAll")}</ActionButton>
         <ActionButton disabled={!selected.length} onClick={() => setSelected([])}>{t("toolbox.clearSelection")}</ActionButton>
         <ActionButton className="is-primary" disabled={!selected.length || !!busy} onClick={() => void importSelected()}>{busy === "import" ? t("toolbox.importing") : t("toolbox.importSelected", { count: selected.length })}</ActionButton>
-      </div>
+      </ActionGrid>
       <Focusable className="nfd-toolbox-list" flow-children="column">
         {roms.map(rom => <div key={rom.path} className="nfd-toolbox-item">
           <div className="nfd-grow">

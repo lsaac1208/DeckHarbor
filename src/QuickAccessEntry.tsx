@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Navigation } from "@decky/ui";
-import { ActionButton, UIStyles, PageHeader } from "./ui";
+import { Focusable, Navigation } from "@decky/ui";
+import { ActionButton, ActionGrid, UIStyles, PageHeader } from "./ui";
 import { MY_LIBRARY_ROUTE, LIBRARY_ROUTE, EMU_MANAGER_ROUTE, SETTINGS_ROUTE, TOOLBOX_ROUTE } from "./routes";
 import { useI18n } from "./i18n";
 
@@ -34,13 +34,13 @@ function useMergeNotice(): string {
 export default function QuickAccessEntry() {
   const { t } = useI18n();
   const mergeReason = useMergeNotice();
-  return <div className="nfd-ui" style={{ padding: 24 }}><UIStyles /><PageHeader title="DeckHarbor" subtitle={t("quick.subtitle")} />
+  return <Focusable className="nfd-ui" flow-children="column" style={{ padding: 24 }}><UIStyles /><PageHeader title="DeckHarbor" subtitle={t("quick.subtitle")} />
     {mergeReason && <div role="status" className="nfd-message">{t("qam.mergeTripped", { reason: mergeReason })}</div>}
-    <div className="nfd-actions">
+    <ActionGrid>
       <ActionButton className="is-primary" onClick={() => Navigation.Navigate(TOOLBOX_ROUTE)}>{t("quick.toolbox")}</ActionButton>
       <ActionButton onClick={() => Navigation.Navigate(MY_LIBRARY_ROUTE)}>{t("quick.myGames")}</ActionButton>
       <ActionButton onClick={() => Navigation.Navigate(LIBRARY_ROUTE)}>{t("quick.discover")}</ActionButton>
       <ActionButton onClick={() => Navigation.Navigate(EMU_MANAGER_ROUTE)}>{t("quick.emulators")}</ActionButton>
       <ActionButton onClick={() => Navigation.Navigate(SETTINGS_ROUTE)}>{t("quick.settings")}</ActionButton>
-    </div></div>;
+    </ActionGrid></Focusable>;
 }

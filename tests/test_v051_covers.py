@@ -244,6 +244,7 @@ class CoverResolverTests(unittest.IsolatedAsyncioTestCase):
         grid.mkdir(parents=True)
         (grid / "100p.png").write_bytes(JPEG)
         (grid / "300p.jpg").write_bytes(JPEG)
+        (grid / "300.jpg").write_bytes(JPEG)
         installed_games.save_installed_games([
             {"game_id": "gba_emulator", "title": "GBA 模拟器", "platform": "gba", "cover_url": "", "steam_appid": 0},
             {"game_id": "local-100", "title": "Already", "platform": "pc", "cover_url": "https://panyiwei.xyz/a.jpg", "steam_appid": 100},
@@ -273,9 +274,11 @@ class CoverResolverTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(cover_resolver.aiohttp, "ClientSession", FakeClientSession):
             stats = await resolver.repair_installed_covers(fetch, home=self.home)
         self.assertEqual(stats, {"total": 5, "already_ok": 1, "repaired": 3, "failed": 1, "updated_records": 3})
-        self.assertEqual(fetched, ["https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/620/library_600x900.jpg"])
-        written = grid / "200p.jpg"
-        self.assertEqual(written.read_bytes(), JPEG)
+        self.assertIn("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/620/library_600x900.jpg", fetched)
+        self.assertIn("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/620/header.jpg", fetched)
+        self.assertEqual((grid / "200p.jpg").read_bytes(), JPEG)
+        self.assertEqual((grid / "200.jpg").read_bytes(), JPEG)
+        self.assertEqual((grid / "100.jpg").read_bytes(), JPEG)
         saved = {item["game_id"]: item["cover_url"] for item in installed_games.load_installed_games()}
         self.assertEqual(saved["gba_emulator"], "http://127.0.0.1:20065/emulator_icons/gba.webp")
         self.assertEqual(saved["local-100"], "http://127.0.0.1:20065/proxy/steam_grid/100")

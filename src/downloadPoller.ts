@@ -325,15 +325,18 @@ class DownloadPoller {
         if (hero) console.log(`[NewFreedeck] hero synthesized from grid for appid=${appid}`);
       }
 
-      // 上封面
+      // 上封面（Steam 官方 eAssetType: 0=竖版p, 1=横幅_hero, 2=Logo_logo, 3=首页横向宽图""）
+      const wide = (artwork as any)["wide"] as { data: string; format: string } | undefined
+        || hero
+        || ((artwork as any)["grid"] as { data: string; format: string } | undefined);
       if (SC.Apps.SetCustomArtworkForApp) {
-        for (const [key, assetType] of [["grid", 0], ["hero", 3], ["logo", 4]] as [string, number][]) {
-          const asset = key === "hero" ? hero : (artwork as any)[key];
+        for (const [key, assetType] of [["grid", 0], ["hero", 1], ["logo", 2], ["wide", 3]] as [string, number][]) {
+          const asset = key === "hero" ? hero : key === "wide" ? wide : (artwork as any)[key];
           if (!asset?.data) continue;
           try {
             const prepared = await this._ensurePng(asset);
             await SC.Apps.ClearCustomArtworkForApp(appid, assetType);
-            await new Promise(r => setTimeout(r, 500));
+            await new Promise(r => setTimeout(r, 300));
             await SC.Apps.SetCustomArtworkForApp(appid, prepared.data, prepared.format, assetType);
           } catch {}
         }

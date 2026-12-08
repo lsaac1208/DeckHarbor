@@ -180,6 +180,20 @@ def clean_title_candidates(title: str = "", title_en: str = "") -> list[str]:
 
 def find_steam_grid_file(appid: int | str, home: str | Path | None = None) -> Path | None:
     """Return a local Steam library grid image for appid, or None."""
+    return _find_steam_asset(appid, ("p", ""), home)
+
+
+def find_steam_wide_grid_file(appid: int | str, home: str | Path | None = None) -> Path | None:
+    """Return the local Steam wide horizontal capsule ({appid}.{ext}, Home Screen slot #1)."""
+    return _find_steam_asset(appid, ("",), home)
+
+
+def find_steam_hero_file(appid: int | str, home: str | Path | None = None) -> Path | None:
+    """Return the local Steam hero banner ({appid}_hero.{ext})."""
+    return _find_steam_asset(appid, ("_hero",), home)
+
+
+def _find_steam_asset(appid: int | str, suffixes: tuple[str, ...], home: str | Path | None = None) -> Path | None:
     text = _appid_text(appid)
     if text is None:
         return None
@@ -190,19 +204,21 @@ def find_steam_grid_file(appid: int | str, home: str | Path | None = None) -> Pa
         users = [path for path in root.iterdir() if path.is_dir()]
     except OSError:
         return None
-    portraits: list[Path] = []
-    squares: list[Path] = []
-    for user in users:
-        grid = user / "config" / "grid"
-        try:
-            if not grid.is_dir() or grid.is_symlink():
+    for suffix in suffixes:
+        matches: list[Path] = []
+        for user in users:
+            grid = user / "config" / "grid"
+            try:
+                if not grid.is_dir() or grid.is_symlink():
+                    continue
+            except OSError:
                 continue
-        except OSError:
-            continue
-        for ext in _GRID_EXTS:
-            portraits.append(grid / f"{text}p.{ext}")
-            squares.append(grid / f"{text}.{ext}")
-    return _newest_safe_grid(portraits) or _newest_safe_grid(squares)
+            for ext in _GRID_EXTS:
+                matches.append(grid / f"{text}{suffix}.{ext}")
+        found = _newest_safe_grid(matches)
+        if found is not None:
+            return found
+    return None
 
 
 def rewrite_legacy_cover_urls(url: str) -> list[str]:
@@ -303,10 +319,8 @@ class CoverResolver:
                     except Exception as exc:
                         _LOGGER.debug("cover repair failed for %s: %s", game.get("game_id"), exc)
                         outcome = "failed"
-                    if outcome == "repaired" and str(game.get("cover_url") or "") == before:
-                        outcome = "already_ok"
                     stats[outcome] += 1
-                    if outcome == "repaired":
+                    if str(game.get("cover_url") or "") != before:
                         stats["updated_records"] += 1
                         changed = True
         finally:
@@ -330,15 +344,62 @@ class CoverResolver:
                 game["cover_url"] = icon
                 return "repaired"
         grid = find_steam_grid_file(appid, home) if appid else None
+        wide = find_steam_wide_grid_file(appid, home) if appid else None
+        hero = find_steam_hero_file(appid, home) if appid else None
         local = f"http://127.0.0.1:20065/proxy/steam_grid/{appid}" if appid else ""
-        if grid is not None and not force:
-            if cover == local:
-                return "already_ok"
+        portrait_changed = False
+        wide_changed = False
+
+        if grid is None or force:
+            urls = await self.resolve_urls(session, title=title, title_en=title_en, platform=platform)
+            payload, chosen = await self._fetch_first_image(urls, fetch_cover_fn)
+            if payload is None or not chosen:
+                if grid is None:
+                    return "failed"
+            else:
+                data, ext = payload
+                wrote = False
+                if appid:
+                    target_dir = _grid_dir_for_write(home, grid or wide or hero)
+                    if target_dir is not None:
+                        target = target_dir / f"{appid}p.{ext}"
+                        _atomic_bytes(target, data)
+                        grid = target
+                        wrote = True
+                new_cover = local if (wrote and local) else _proxied_cover(chosen, title, title_en, platform, appid)
+                if cover != new_cover or wrote:
+                    game["cover_url"] = new_cover
+                    portrait_changed = True
+        elif cover != local and local:
             game["cover_url"] = local
+            portrait_changed = True
+
+        # Ensure Steam Home Screen Slot #1 horizontal wide capsule ({appid}.{ext}) exists!
+        if appid and (wide is None or force):
+            target_dir = _grid_dir_for_write(home, wide or grid or hero)
+            if target_dir is not None:
+                wide_urls = await self.resolve_wide_urls(session, title=title, title_en=title_en, platform=platform)
+                wide_payload, _ = await self._fetch_first_image(wide_urls, fetch_cover_fn)
+                if wide_payload is not None:
+                    w_data, w_ext = wide_payload
+                    _atomic_bytes(target_dir / f"{appid}.{w_ext}", w_data)
+                    wide_changed = True
+                    if hero is None:
+                        _atomic_bytes(target_dir / f"{appid}_hero.{w_ext}", w_data)
+                else:
+                    fallback_src = hero or grid
+                    if fallback_src is not None and fallback_src.is_file():
+                        fb_payload = _image_payload(fallback_src.read_bytes())
+                        if fb_payload is not None:
+                            fb_data, fb_ext = fb_payload
+                            _atomic_bytes(target_dir / f"{appid}.{fb_ext}", fb_data)
+                            wide_changed = True
+
+        if portrait_changed or wide_changed:
             return "repaired"
-        urls = await self.resolve_urls(session, title=title, title_en=title_en, platform=platform)
-        payload = None
-        chosen = ""
+        return "already_ok"
+
+    async def _fetch_first_image(self, urls: list[str], fetch_cover_fn) -> tuple[tuple[bytes, str] | None, str]:
         for url in urls:
             try:
                 result = fetch_cover_fn(url)
@@ -348,25 +409,32 @@ class CoverResolver:
                 continue
             payload = _image_payload(result)
             if payload is not None:
-                chosen = url
-                break
-        if payload is None or not chosen:
-            return "failed"
-        data, ext = payload
-        wrote = False
-        if appid:
-            target_dir = _grid_dir_for_write(home, grid)
-            if target_dir is not None:
-                _atomic_bytes(target_dir / f"{appid}p.{ext}", data)
-                wrote = True
-        if wrote and local:
-            new_cover = local
-        else:
-            new_cover = _proxied_cover(chosen, title, title_en, platform, appid)
-        if cover == new_cover and grid is not None and not force:
-            return "already_ok"
-        game["cover_url"] = new_cover
-        return "repaired"
+                return payload, url
+        return None, ""
+
+    async def resolve_wide_urls(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        title: str = "",
+        title_en: str = "",
+        platform: str = "",
+    ) -> list[str]:
+        """Resolve landscape wide capsule URLs for Steam Home Screen Slot #1 ({appid}.{ext})."""
+        candidates = clean_title_candidates(title, title_en)
+        if not candidates:
+            return []
+        kind = _canon_platform(platform)
+        if kind == "switch" or (not kind and _looks_switch(title, title_en, *candidates)):
+            urls = await self._from_switch(session, candidates, prefer_banner=True)
+            if urls:
+                return urls
+        steam_wide = await self._from_steam(session, candidates, wide=True)
+        if steam_wide:
+            return steam_wide
+        if kind != "switch" and _looks_switch(title, title_en, *candidates):
+            return await self._from_switch(session, candidates, prefer_banner=True)
+        return []
 
     async def _from_platform(self, session, platform: str, title: str, title_en: str, candidates: list[str]) -> list[str]:
         kind = _canon_platform(platform)
@@ -430,19 +498,23 @@ class CoverResolver:
         rows = payload.get("data") if isinstance(payload, dict) else None
         return rows or []
 
-    async def _from_switch(self, session, candidates: list[str]) -> list[str]:
+    async def _from_switch(self, session, candidates: list[str], *, prefer_banner: bool = False) -> list[str]:
         entries = await self._switch_entries(session)
-        best_url = ""
+        best_entry: list[str] | None = None
         best_score = 0.0
-        for name, raw_icon in entries:
+        for row in entries:
+            name = row[0]
             for candidate in candidates:
                 score = _similarity(candidate, name)
                 if score > best_score:
                     best_score = score
-                    best_url = raw_icon
-        if best_url and best_score >= 0.8:
-            return [_nintendo_icon(best_url)]
-        return []
+                    best_entry = row
+        if not best_entry or best_score < 0.8:
+            return []
+        icon = _nintendo_icon(best_entry[1]) if len(best_entry) >= 2 else ""
+        banner = _nintendo_icon(best_entry[2]) if len(best_entry) >= 3 else ""
+        ordered = [banner, icon] if prefer_banner else [icon, banner]
+        return _dedupe_urls([u for u in ordered if u])
 
     async def _switch_entries(self, session) -> list[list[str]]:
         async with self._lock("switch"):
@@ -552,7 +624,7 @@ class CoverResolver:
                 files.append(name)
         return files
 
-    async def _from_steam(self, session, candidates: list[str]) -> list[str]:
+    async def _from_steam(self, session, candidates: list[str], *, wide: bool = False) -> list[str]:
         best = None
         best_score = 0.0
         for query in candidates[:4]:
@@ -585,11 +657,19 @@ class CoverResolver:
         if not best or best_score < 0.8:
             return []
         appid = int(best["id"])
-        urls = [
-            f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/library_600x900.jpg",
-            f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/library_600x900.jpg",
-            f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/header.jpg",
-        ]
+        if wide:
+            urls = [
+                f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/header.jpg",
+                f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/header.jpg",
+                f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/header.jpg",
+                f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/library_hero.jpg",
+            ]
+        else:
+            urls = [
+                f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/library_600x900.jpg",
+                f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/library_600x900.jpg",
+                f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/header.jpg",
+            ]
         tiny = str(best.get("tiny_image") or "")
         if tiny.startswith("https://"):
             urls.append(tiny)

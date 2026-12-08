@@ -485,7 +485,7 @@ test('toolbox helpers format storage, filter roms, and gate verified updates', (
   assert.equal(model.STORAGE_CLEAN_TARGETS.logs, 'logs');
   assert.equal(model.STORAGE_CLEAN_TARGETS.orphanedShadercache, 'orphaned_shadercache');
   assert.equal(model.STORAGE_CLEAN_TARGETS.orphanedCompatdata, 'orphaned_compatdata');
-  assert.equal(model.APP_VERSION, '0.5.1');
+  assert.equal(model.APP_VERSION, '0.5.2');
   const api = fs.readFileSync(path.join(__dirname, '../src/api.ts'), 'utf8');
   assert.match(api, /export const toolboxRepairCovers = callable/);
   assert.match(api, /toolbox_repair_covers/);

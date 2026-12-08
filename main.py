@@ -2875,6 +2875,10 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                             decky.logger.info("_sgdb: portrait filled from cover_url=%s", cover_url[:80])
                     except Exception as e:
                         decky.logger.warning("_sgdb: portrait fill failed: %s", e)
+                if "wide" not in pending:
+                    wide_src = pending.get("hero") or pending.get("grid")
+                    if wide_src and wide_src.get("data"):
+                        save_asset("wide", "", base64.b64decode(wide_src["data"]), wide_src.get("format", "png"))
                 self._pending_artwork[appid] = pending
                 decky.logger.info("_sgdb: SGDB success, %d assets pending", len(pending))
                 return
@@ -2891,13 +2895,13 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 cdn_pending = {}
                 for key, asset in steam_assets.items():
                     try:
-                        stem = {"grid": "p", "hero": "_hero", "logo": "_logo"}[key]
+                        stem = {"grid": "p", "wide": "", "hero": "_hero", "logo": "_logo"}[key]
                         save_asset(key, stem, asset["data"], asset.get("format", "png"))
                         cdn_pending[key] = pending[key]
                     except Exception as e:
                         decky.logger.warning("_sgdb: Steam CDN %s failed: %s", key, e)
                 if cdn_pending:
-                    # Steam CDN 部分命中时同样补全 portrait
+                    # Steam CDN 部分命中时同样补全 portrait 与 wide
                     if "grid" not in cdn_pending and cover_url:
                         try:
                             asset = await self._download_image(cover_url, timeout=15)
@@ -2907,6 +2911,11 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                                 decky.logger.info("_sgdb: portrait filled from cover_url for CDN")
                         except Exception as e:
                             decky.logger.warning("_sgdb: portrait fill failed: %s", e)
+                    if "wide" not in cdn_pending:
+                        wide_src = cdn_pending.get("hero") or cdn_pending.get("grid")
+                        if wide_src and wide_src.get("data"):
+                            save_asset("wide", "", base64.b64decode(wide_src["data"]), wide_src.get("format", "png"))
+                            cdn_pending["wide"] = pending["wide"]
                     self._pending_artwork[appid] = cdn_pending
                     decky.logger.info("_sgdb: Steam CDN success, %d assets pending", len(cdn_pending))
                     return
@@ -2918,6 +2927,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 asset = await self._download_image(cover_url, timeout=15)
                 if asset and asset.get("data"):
                     save_asset("grid", "p", asset["data"], asset.get("format", "png"))
+                    save_asset("wide", "", asset["data"], asset.get("format", "png"))
                     self._pending_artwork[appid] = pending
                     decky.logger.info("_sgdb: Layer 5 cover ready")
                     return
@@ -3174,6 +3184,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         cdn_base = f"https://cdn.cloudflare.steamstatic.com/steam/apps/{steam_appid}"
         targets = [
             ("grid", f"{cdn_base}/library_600x900.jpg"),
+            ("wide", f"{cdn_base}/header.jpg"),
             ("hero", f"{cdn_base}/library_hero.jpg"),
             ("logo", f"{cdn_base}/logo.png"),
         ]
@@ -3200,7 +3211,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                         except Exception:
                             pass
 
-                    missing = {"grid", "hero", "logo"} - set(assets.keys())
+                    missing = {"grid", "wide", "hero", "logo"} - set(assets.keys())
                     if missing:
                         try:
                             appdetails_url = "https://store.steampowered.com/api/appdetails?" + urllib.parse.urlencode({
@@ -3219,6 +3230,11 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                                             entry.get("capsule_image"),
                                             (steam_match or {}).get("logo"),
                                             (steam_match or {}).get("icon"),
+                                        ],
+                                        "wide": [
+                                            entry.get("header_image"),
+                                            entry.get("capsule_image"),
+                                            entry.get("library_hero"),
                                         ],
                                         "hero": [
                                             entry.get("library_hero"),

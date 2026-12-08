@@ -1,5 +1,7 @@
 # 变更记录
 
+- [0.5.2 · 2D 手柄网格导航修复与 Steam 首页横向宽图封面补全](CHANGELOG-0.5.2.md)
+
 - [0.5.1 · 全平台免 Key 智能封面补全引擎与已安装游戏一键补图](CHANGELOG-0.5.1.md)
 
 - [0.5.0 · 掌机管家（Toolbox）、双语国际化与 Steam Deck OLED 旗舰升级](CHANGELOG-0.5.0.md)
