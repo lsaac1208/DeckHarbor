@@ -4,7 +4,7 @@ import { downloadFailed, downloadSucceeded } from "./downloadState";
    NewFreedeck — 全局下载轮询器（含 Steam 导入）
    ═══════════════════════════════════════════ */
 
-import { downloadPoll, downloadCancel, downloadStart, downloadList, downloadPause, downloadResume, getPendingArtwork, importApplied, getSettings, deleteArchive, steamFinishImport } from "./api";
+import { downloadPoll, downloadCancel, downloadStart, downloadList, downloadPause, downloadResume, getPendingArtwork, importApplied, getSettings, deleteArchive, steamFinishImport, formatDownloadErrorMessage } from "./api";
 import { upsertDownload, removeDownload, getDownloadQueue } from "./downloadStore";
 import { applyRomLaunchOptions } from "./romImport";
 
@@ -23,6 +23,7 @@ class DownloadPoller {
   private _polling = new Set<string>();
   private _importing = new Map<string, boolean>(); // 防重复导入
   private _doneNotified = new Set<string>();       // 已完成已弹 toast
+  private _failNotified = new Set<string>();       // 失败已弹 toast，避免同一任务重复打扰
   private _failStreak = new Map<string, number>();
   private _stall = new Map<string, { cursor: string; count: number; skipped: number }>();
 
@@ -83,14 +84,17 @@ class DownloadPoller {
       if (r?.status !== "success") throw new Error(r?.message || "下载任务操作失败");
       if (action === "cancel") {
         this._stopPolling(taskId); removeDownload(taskId);
-        this._doneNotified.delete(taskId); this._importing.delete(taskId);
+        this._doneNotified.delete(taskId); this._failNotified.delete(taskId); this._importing.delete(taskId);
       } else {
         if (r.data) upsertDownload(r.data as any);
         if (action === "pause") this._stopPolling(taskId);
-        else this.addTask(taskId);
+        else {
+          this._failNotified.delete(taskId);
+          this.addTask(taskId);
+        }
       }
     } catch (e: any) {
-      toaster.toast({ title: "下载任务", body: e?.message || "操作失败，请重试" });
+      toaster.toast({ title: "下载任务", body: formatDownloadErrorMessage(e?.message || "操作失败，请重试") });
     }
   }
 
@@ -136,6 +140,7 @@ class DownloadPoller {
     this._polling.clear();
     this._importing.clear();
     this._doneNotified.clear();
+    this._failNotified.clear();
     this._failStreak.clear();
     this._stall.clear();
   }
@@ -180,15 +185,36 @@ class DownloadPoller {
   }
 
   private async _handleTaskDone(taskId: string, data: any) {
-    if (downloadFailed(data)) return; // 保留失败任务和下载文件供排查
+    if (downloadFailed(data)) {
+      if (!this._failNotified.has(taskId)) {
+        this._failNotified.add(taskId);
+        const isInstallFailure = data.status !== "failed" && (data.extract_status === "failed" || data.import_status === "failed");
+        const rawErr = isInstallFailure
+          ? (data.extract_status === "failed" ? (data.extract_error || data.error) : (data.import_error || data.error))
+          : (data.error || data.extract_error || data.import_error);
+        const prefix = isInstallFailure ? "安装失败" : "下载失败";
+        toaster.toast({
+          title: data.game_title ? `${prefix}：${data.game_title}` : prefix,
+          body: formatDownloadErrorMessage(String(rawErr || "请检查网络或网盘登录状态")),
+          duration: 5000,
+        });
+      }
+      return; // 保留失败任务和下载文件供排查
+    }
     if (this._doneNotified.has(taskId)) return; // 已通知过
     this._doneNotified.add(taskId);
 
-    // 检查是否开启安装后自动删除压缩包
+    // 检查是否开启安装后自动删除压缩包（直装 ROM 与未解压任务受保护，不删）
     try {
       const s = await getSettings();
-      if (s?.data?.auto_delete_after_install && data?.file_path) {
-        await deleteArchive({ file_path: data.file_path });
+      const canDeleteArchive = (
+        s?.data?.auto_delete_after_install
+        && data?.file_path
+        && data?.has_extracted_archives !== false
+        && (!data?.rom_path || data.rom_path !== data.file_path)
+      );
+      if (canDeleteArchive) {
+        await deleteArchive({ file_path: data.file_path, task_id: taskId });
       }
     } catch {}
 

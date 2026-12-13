@@ -7,6 +7,7 @@ import { downloadFailed, downloadSucceeded } from "../downloadState";
 import { Focusable, showModal, ConfirmModal } from "@decky/ui";
 import { useState } from "react";
 import type { DownloadTask } from "../api";
+import { formatDownloadErrorMessage } from "../api";
 import { getDownloadPoller } from "../downloadPoller";
 
 interface DownloadStackProps {
@@ -40,6 +41,7 @@ function DownloadCard({ task }: { task: DownloadTask }) {
   const isImportDone = task.import_status === "complete";
   const isPaused = task.status === "paused";
   const isFailed = downloadFailed(task);
+  const canRetryInstall = isFailed && task.status === "complete" && (task.extract_status === "failed" || task.import_status === "failed");
   const isDone = downloadSucceeded(task);
   const isRunning = !isPaused && !isFailed && !isDone && task.status !== "complete";
 
@@ -55,7 +57,7 @@ function DownloadCard({ task }: { task: DownloadTask }) {
 
   const handleA = () => {
     const poller = getDownloadPoller();
-    if (isPaused) {
+    if (isPaused || canRetryInstall) {
       poller.resumeTask(task.task_id);
     } else if (isRunning) {
       poller.pauseTask(task.task_id);
@@ -84,7 +86,7 @@ function DownloadCard({ task }: { task: DownloadTask }) {
     }
   };
 
-  const aLabel = isPaused ? "继续" : isRunning ? "暂停" : isDone ? "" : "";
+  const aLabel = isPaused ? "继续" : canRetryInstall ? "重试安装" : isRunning ? "暂停" : "";
   const xLabel = isDone || isFailed ? "清除" : (isRunning || isPaused) ? "取消任务" : "";
 
   return (
@@ -148,7 +150,7 @@ function DownloadCard({ task }: { task: DownloadTask }) {
           overflowWrap: "anywhere",
         }}>{name || "下载中..."}</div>
         <div style={{ fontSize: 12, color: "#8b929a", marginTop: 4, overflowWrap: "anywhere" }}>
-          {isFailed ? (task.import_error || task.extract_error || task.error || "失败，请从游戏详情重新安装")
+          {isFailed ? formatDownloadErrorMessage(task.import_error || task.extract_error || task.error || "失败，请从游戏详情重新安装")
             : isImportDone ? (task.game_id?.endsWith("_emulator") ? "模拟器已部署" : "已导入 Steam")
             : isPaused ? "已暂停"
             : isImporting ? "导入中"

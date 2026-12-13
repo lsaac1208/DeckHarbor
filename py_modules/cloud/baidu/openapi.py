@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 import aiohttp
 
 from .client import BaiduApiError, fetch_baidu_download_url, is_baidu_web_auth_error, resolve_baidu_share
-from cloud.models import ShareFile, ShareInfo as ResolvedShare
+from cloud.models import CloudProviderId, ShareFile, ShareInfo as ResolvedShare
 
 
 # ── 内置 Freedeck 百度开放平台应用 ──
@@ -1406,13 +1406,12 @@ async def resolve_baidu_openapi_resource(
         raise BaiduOpenApiError("百度网盘官方资源描述符缺少 path 或 fs_id", diagnostics={"descriptor": descriptor})
 
     resolved_files = [
-        ResolvedFile(
+        ShareFile(
             file_id=str(item.get("file_id", "") or ""),
             name=str(item.get("name", "") or ""),
-            size=max(0, int(item.get("size", 0) or 0)),
-            is_folder=bool(item.get("is_folder", False)),
+            size_bytes=max(0, int(item.get("size", 0) or 0)),
+            is_directory=bool(item.get("is_folder", False)),
             path=str(item.get("path", "") or ""),
-            folder_path=str(item.get("folder_path", "") or ""),
         )
         for item in files_meta
         if str(item.get("file_id", "") or "").strip()
@@ -1421,13 +1420,12 @@ async def resolve_baidu_openapi_resource(
         files_meta = []
         if await _append_meta_by_fs_id(fs_id):
             resolved_files = [
-                ResolvedFile(
+                ShareFile(
                     file_id=str(item.get("file_id", "") or ""),
                     name=str(item.get("name", "") or ""),
-                    size=max(0, int(item.get("size", 0) or 0)),
-                    is_folder=bool(item.get("is_folder", False)),
+                    size_bytes=max(0, int(item.get("size", 0) or 0)),
+                    is_directory=bool(item.get("is_folder", False)),
                     path=str(item.get("path", "") or ""),
-                    folder_path=str(item.get("folder_path", "") or ""),
                 )
                 for item in files_meta
                 if str(item.get("file_id", "") or "").strip()
@@ -1458,9 +1456,11 @@ async def resolve_baidu_openapi_resource(
         },
     }
     resolved = ResolvedShare(
+        provider=CloudProviderId.BAIDU,
         share_code="baidu-openapi",
         share_id=path or fs_id or resource_display_name or "baidu-openapi",
-        pwd="",
+        access_code="",
+        title=resource_display_name,
         files=resolved_files,
     )
     return resolved, share_ctx
@@ -1481,7 +1481,7 @@ async def resolve_baidu_openapi_share_url(*, share_url: str) -> Tuple[ResolvedSh
         "share_id": str(legacy_ctx.get("share_id", "") or resolved.share_id or "").strip(),
         "uk": str(legacy_ctx.get("uk", "") or "").strip(),
         "surl": str(legacy_ctx.get("surl", "") or resolved.share_code or "").strip(),
-        "pwd": str(legacy_ctx.get("pwd", "") or resolved.pwd or "").strip(),
+        "pwd": str(legacy_ctx.get("pwd", "") or getattr(resolved, "access_code", getattr(resolved, "pwd", "")) or "").strip(),
         "randsk": str(legacy_ctx.get("randsk", "") or "").strip(),
         "sekey": str(legacy_ctx.get("sekey", "") or "").strip(),
         "files": {},
@@ -1491,21 +1491,37 @@ async def resolve_baidu_openapi_share_url(*, share_url: str) -> Tuple[ResolvedSh
         file_id = str(getattr(item, "file_id", "") or "").strip()
         if not file_id:
             continue
+        item_path = str(getattr(item, "path", "") or "").strip()
         ctx_files[file_id] = {
             "file_id": file_id,
             "name": str(getattr(item, "name", "") or "").strip(),
-            "size": max(0, int(getattr(item, "size", 0) or 0)),
-            "is_folder": bool(getattr(item, "is_folder", False)),
-            "path": str(getattr(item, "path", "") or "").strip(),
-            "folder_path": str(getattr(item, "folder_path", "") or "").strip(),
+            "size": max(0, int(getattr(item, "size_bytes", getattr(item, "size", 0)) or 0)),
+            "is_folder": bool(getattr(item, "is_directory", getattr(item, "is_folder", False))),
+            "path": item_path,
+            "folder_path": str(getattr(item, "folder_path", "") or (os.path.dirname(item_path) or "/" if item_path else "")).strip(),
         }
     return resolved, share_ctx
+
+
+_TRUSTED_BAIDU_DLINK_HOSTS = ("baidu.com", "baidupcs.com")
+
+
+def _is_trusted_baidu_dlink(url: str) -> bool:
+    parts = urlparse(url)
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return False
+    host = parts.hostname.lower()
+    return host in _TRUSTED_BAIDU_DLINK_HOSTS or any(
+        host.endswith("." + suffix) for suffix in _TRUSTED_BAIDU_DLINK_HOSTS
+    )
 
 
 def _append_access_token_to_dlink(dlink: str, access_token: str) -> str:
     direct_url = str(dlink or "").strip()
     if not direct_url:
         return ""
+    if not _is_trusted_baidu_dlink(direct_url):
+        return direct_url
     try:
         parsed = urlparse(direct_url)
         query = parse_qs(parsed.query or "")
@@ -1526,8 +1542,7 @@ def _append_access_token_to_dlink(dlink: str, access_token: str) -> str:
             )
         )
     except Exception:
-        joiner = "&" if "?" in direct_url else "?"
-        return f"{direct_url}{joiner}access_token={access_token}&clienttype=0&web=1"
+        return direct_url
 
 
 async def _transfer_baidu_openapi_share_file(
@@ -1919,6 +1934,7 @@ async def fetch_baidu_openapi_download_url(
     share_ctx: Dict[str, Any],
     file_id: str,
     web_cookie: str = "",
+    force_refresh: bool = False,
 ) -> str:
     target_id = str(file_id or "").strip()
     if not target_id:
@@ -1926,7 +1942,9 @@ async def fetch_baidu_openapi_download_url(
 
     ctx_files = share_ctx.get("files") if isinstance(share_ctx.get("files"), dict) else {}
     cached_meta = ctx_files.get(target_id) if isinstance(ctx_files, dict) else None
-    dlink = str(isinstance(cached_meta, dict) and cached_meta.get("dlink") or "").strip()
+    if force_refresh and isinstance(cached_meta, dict):
+        cached_meta.pop("dlink", None)
+    dlink = "" if force_refresh else str(isinstance(cached_meta, dict) and cached_meta.get("dlink") or "").strip()
     if not dlink:
         target_fs_id = target_id
         share_source = str(share_ctx.get("share_source", "") or "").strip().lower()

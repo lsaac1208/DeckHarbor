@@ -22,33 +22,35 @@ import aiohttp
 
 # ── 常量 ──────────────────────────────────
 
-ARIA2_CONF = {
-    "continue": "true",
-    "allow-overwrite": "true",
-    "auto-file-renaming": "false",
-    "max-concurrent-downloads": "5",
-    "max-connection-per-server": "8",
-    "split": "8",
-    "min-split-size": "1M",
-    "max-tries": "5",
-    "retry-wait": "10",
-    "max-file-not-found": "3",
-    "log-level": "warn",
-    "connect-timeout": "10",
-    "timeout": "30",
-    "file-allocation": "none",     # Steam Deck SD 卡不预分配
-    "disk-cache": "32M",
-    "check-integrity": "true",
-    "always-resume": "true",
-    "summary-interval": "0",       # 不输出摘要日志
-}
-
 _LOGGER = logging.getLogger("NewFreedeck")
 
 UA = (
     "Mozilla/5.0 (X11; Linux x86_64; Valve Steam Gamepad) "
     "AppleWebKit/537.36 Chrome/126.0.6478.183 Safari/537.36"
 )
+
+ARIA2_CONF = {
+    "continue": "true",
+    "allow-overwrite": "true",
+    "auto-file-renaming": "false",
+    "disable-ipv6": "true",
+    "user-agent": UA,
+    "max-concurrent-downloads": "2",
+    "max-connection-per-server": "4",
+    "split": "4",
+    "min-split-size": "1M",
+    "max-tries": "5",
+    "retry-wait": "10",
+    "max-file-not-found": "3",
+    "log-level": "warn",
+    "connect-timeout": "15",
+    "timeout": "60",
+    "file-allocation": "none",     # Steam Deck SD 卡不预分配
+    "disk-cache": "32M",
+    "check-integrity": "true",
+    "always-resume": "true",
+    "summary-interval": "0",       # 不输出摘要日志
+}
 
 
 # ── 数据模型 ──────────────────────────────
@@ -150,20 +152,38 @@ class Aria2Rpc:
         if self._session is not None:
             await self._session.close()
 
-    async def reconcile(self, active_gids: set[str]) -> None:
-        active = await self.call("aria2.tellActive", [["gid"]])
+    async def reconcile(
+        self,
+        active_gids: set[str],
+        paused_gids: set[str] | None = None,
+    ) -> None:
+        paused_set = set(paused_gids or ())
+        keep_set = set(active_gids) | paused_set
+        active = await self.call("aria2.tellActive", [["gid", "status"]])
         tasks = list(active)
         offset = 0
         while True:
-            waiting = await self.call("aria2.tellWaiting", [offset, 100, ["gid"]])
+            waiting = await self.call("aria2.tellWaiting", [offset, 100, ["gid", "status"]])
             tasks.extend(waiting)
             if len(waiting) < 100:
                 break
             offset += len(waiting)
-        orphaned = {task["gid"] for task in tasks} - active_gids
-        for gid in orphaned:
-            await self.remove(gid)
-        if orphaned:
+        changed = False
+        for task in tasks:
+            gid = task.get("gid", "")
+            if not gid:
+                continue
+            if gid not in keep_set:
+                await self.remove(gid)
+                changed = True
+            elif gid in paused_set and str(task.get("status", "")).lower() in ("active", "waiting"):
+                try:
+                    await self.pause(gid)
+                    changed = True
+                except Exception as exc:
+                    if "not found" not in str(exc).lower():
+                        raise
+        if changed:
             await self.call("aria2.saveSession")
 
     async def health(self) -> bool:
@@ -175,20 +195,63 @@ class Aria2Rpc:
 
     # ── 便捷方法 ──
 
-    async def add_uri(self, uri: str, dir_: str, out: str,
-                      cookie: str = "", split: int = 8) -> str:
-        headers = [
-            f"User-Agent: {UA}",
-            "Referer: https://cloud.189.cn/",
-        ]
+    async def add_uri(
+        self,
+        uri: str,
+        dir_: str,
+        out: str,
+        cookie: str = "",
+        split: int = 4,
+        headers: Optional[List[str] | Dict[str, str]] = None,
+    ) -> str:
+        merged_headers: Dict[str, str] = {
+            "user-agent": f"User-Agent: {UA}",
+            "referer": "Referer: https://cloud.189.cn/",
+        }
         if cookie:
-            headers.append(f"Cookie: {cookie}")
+            merged_headers["cookie"] = f"Cookie: {cookie}"
+
+        extra_order: List[str] = []
+        if isinstance(headers, dict):
+            for key, val in headers.items():
+                key_str = str(key or "").strip()
+                if not key_str:
+                    continue
+                key_lower = key_str.lower()
+                line = f"{key_str}: {str(val or '').strip()}"
+                if key_lower not in merged_headers:
+                    extra_order.append(key_lower)
+                merged_headers[key_lower] = line
+        elif isinstance(headers, (list, tuple)):
+            for raw in headers:
+                line = str(raw or "").strip()
+                if not line or ":" not in line:
+                    continue
+                key_lower = line.split(":", 1)[0].strip().lower()
+                if not key_lower:
+                    continue
+                if key_lower not in merged_headers:
+                    extra_order.append(key_lower)
+                merged_headers[key_lower] = line
+
+        base_order = ["user-agent", "referer"]
+        if "cookie" in merged_headers:
+            base_order.append("cookie")
+        ordered_keys = list(dict.fromkeys(base_order + extra_order))
+        header_list = [
+            merged_headers[k]
+            for k in ordered_keys
+            if k in merged_headers
+        ]
+
+        max_split = int(ARIA2_CONF["split"])
+        effective_split = max(1, min(int(split), max_split))
 
         options = {
             "dir": dir_,
             "out": out,
-            "header": headers,
-            "split": str(min(split, int(ARIA2_CONF["split"]))),
+            "header": header_list,
+            "split": str(effective_split),
             "max-connection-per-server": ARIA2_CONF["max-connection-per-server"],
             "continue": "true",
             "allow-overwrite": "true",
@@ -199,6 +262,33 @@ class Aria2Rpc:
         if not gid:
             raise RuntimeError("aria2.addUri 返回空 gid")
         return gid
+
+    async def change_uri(
+        self,
+        gid: str,
+        file_index: int = 1,
+        del_uris: Optional[List[str]] = None,
+        add_uris: Optional[List[str]] = None,
+        position: Optional[int] = None,
+    ) -> Any:
+        params: List[Any] = [
+            gid,
+            int(file_index),
+            list(del_uris or []),
+            list(add_uris or []),
+        ]
+        if position is not None:
+            params.append(int(position))
+        return await self.call("aria2.changeUri", params)
+
+    async def remove_result(self, gid: str) -> None:
+        try:
+            await self.call("aria2.removeDownloadResult", [gid])
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if "not found" in msg or "no download result" in msg:
+                return
+            raise
 
     async def tell_status(self, gid: str) -> dict:
         keys = ["status", "totalLength", "completedLength", "downloadSpeed",
@@ -238,10 +328,17 @@ class DownloadEngine:
     def ready(self) -> bool:
         return self.rpc is not None
 
-    async def start(self, active_gids: set[str] | None = None) -> None:
+    async def start(
+        self,
+        active_gids: set[str] | None = None,
+        *,
+        paused_gids: set[str] | None = None,
+    ) -> None:
         if self.ready:
             return
         active_gids = set(active_gids or ())
+        paused_gids = set(paused_gids or ())
+        keep_gids = active_gids | paused_gids
         bin_ = _binary_path(self._plugin_dir)
         try:
             mode = os.stat(bin_).st_mode
@@ -254,7 +351,7 @@ class DownloadEngine:
         secret = uuid.uuid4().hex
         session_file = os.path.join(self._work_dir, "aria2.session")
 
-        await asyncio.to_thread(_prune_session, session_file, active_gids)
+        await asyncio.to_thread(_prune_session, session_file, keep_gids)
 
         args = [
             bin_,
@@ -291,7 +388,10 @@ class DownloadEngine:
                 if self._proc.returncode is not None:
                     raise RuntimeError(f"aria2c exited with status {self._proc.returncode}")
                 if await rpc.health():
-                    await asyncio.wait_for(rpc.reconcile(active_gids), timeout=2)
+                    await asyncio.wait_for(
+                        rpc.reconcile(active_gids, paused_gids=paused_gids),
+                        timeout=2,
+                    )
                     self.rpc = rpc
                     return
                 await asyncio.sleep(0.2)

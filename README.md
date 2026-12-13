@@ -2,9 +2,9 @@
 
 **在 SteamOS 中管理游戏库、发现游戏与配置模拟器的 Decky 插件。**
 
-基于 **NewFreedeck v0.3** 升级开发，当前版本 **0.5.3**。这是独立的二次开发版本，不是原项目、Valve 或 Decky 的官方发行版。
+基于 **NewFreedeck v0.3** 升级开发，当前版本 **0.5.4**。这是独立的二次开发版本，不是原项目、Valve 或 Decky 的官方发行版。
 
-> **0.5.3 最新升级**：彻底修复 PS3（天翼云 `folderList` 按需展开 + 分卷解压 + `EBOOT.BIN` 导入）、FC / MD（`MB`/`Mb` 大小写匹配 + 多汉化版本误判多盘）全平台模拟器下载问题，修复 LSFG 双 `%command%` 与 GBK 压缩包中文文件名落盘，并按 Steam Deck 实机 SDL 硬件键值统一重构 Lime3DS / melonDS / RPCS3 / Nestopia / Eden 手柄映射。详见 [0.5.3 变更记录](CHANGELOG-0.5.3.md) · [0.5.2 变更记录](CHANGELOG-0.5.2.md) · [0.5.1 变更记录](CHANGELOG-0.5.1.md) · [0.5.0 变更记录](CHANGELOG-0.5.0.md)。
+> **0.5.4 最新升级**：新增直链 / OpenList（AList）、夸克、123 云盘、城通网盘载具支持与凭据域隔离脱敏；重构 PC 多文件/分卷滚动下载队列、直链过期自动刷新与 `.aria2` 续传保留；修复 HTTP 400 / 天翼 `UserStatusFreezed` 误重试与报错提示、目录 `notes` 压缩包密码提取、`PC.zip` 通用名目录映射及失败后直接「重试安装」，并补充 Lime3DS / mGBA Steam Deck 手柄兼容。详见 [0.5.4 变更记录](CHANGELOG-0.5.4.md) · [0.5.3 变更记录](CHANGELOG-0.5.3.md) · [0.5.2 变更记录](CHANGELOG-0.5.2.md) · [0.5.1 变更记录](CHANGELOG-0.5.1.md) · [0.5.0 变更记录](CHANGELOG-0.5.0.md)。
 
 ![DeckHarbor 发现页面](docs/screenshots/discover.png)
 

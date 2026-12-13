@@ -151,7 +151,7 @@ class EmulatorAdapter:
                     f'"engine:sdl,port:0,guid:{STEAM_DECK_SDL_GUID},axis_x:{x},axis_y:{y},deadzone:0.150000"',
                 )
         else:
-            # Lime3DS / Citra 使用 profiles\1\* 键名
+            # Lime3DS / Citra 使用 profiles\1\* 键名；用 guid:0 兼容 SDL2 2.26+ CRC16 GUID 变化
             prefix = "profiles\\1\\"
             cfg.set(section, "profile", "0")
             cfg.set(section, r"profile\default", "false")
@@ -163,22 +163,22 @@ class EmulatorAdapter:
             for name, code in buttons.items():
                 self._qt_set_str(
                     cfg, section, f"{prefix}button_{name}",
-                    f'"button:{code},engine:sdl,guid:{STEAM_DECK_SDL_GUID},port:0"',
+                    f'"button:{code},engine:sdl,guid:0,port:0"',
                 )
             for direction in ("up", "down", "left", "right"):
                 self._qt_set_str(
                     cfg, section, f"{prefix}button_{direction}",
-                    f'"direction:{direction},engine:sdl,guid:{STEAM_DECK_SDL_GUID},hat:0,port:0"',
+                    f'"direction:{direction},engine:sdl,guid:0,hat:0,port:0"',
                 )
             for name, axis in (("zl", 2), ("zr", 5)):
                 self._qt_set_str(
                     cfg, section, f"{prefix}button_{name}",
-                    f'"axis:{axis},direction:+,engine:sdl,guid:{STEAM_DECK_SDL_GUID},port:0,threshold:0.5"',
+                    f'"axis:{axis},direction:+,engine:sdl,guid:0,port:0,threshold:0.5"',
                 )
             for name, x, y in (("circle_pad", 0, 1), ("c_stick", 3, 4)):
                 self._qt_set_str(
                     cfg, section, f"{prefix}{name}",
-                    f'"axis_x:{x},axis_y:{y},deadzone:0.15,engine:sdl,guid:{STEAM_DECK_SDL_GUID},port:0"',
+                    f'"axis_x:{x},axis_y:{y},deadzone:0.15,engine:sdl,guid:0,port:0"',
                 )
 
     def bootstrap_install(self, install_dir: str,
@@ -559,8 +559,28 @@ class MgbaAdapter(EmulatorAdapter):
         config.read(path, encoding='utf-8')
         if not config.has_section('ports.qt'): config.add_section('ports.qt')
         config.set('ports.qt', 'fullscreen', '1')
-        with path.open('w', encoding='utf-8') as file: config.write(file)
-        return ['mGBA 便携/全屏配置已写入；保留模拟器自带 SDL 手柄映射']
+        # mGBA 0.10.x Qt 使用 SDL_BINDING_BUTTON (SDLB)，默认只绑了摇杆/十字键而未匹配 Steam Deck 按钮
+        sdlb_map = {
+            'keyA': '1', 'keyB': '0', 'keyL': '4', 'keyR': '5',
+            'keyStart': '7', 'keySelect': '6',
+            'keyUp': '-1', 'keyDown': '-1', 'keyLeft': '-1', 'keyRight': '-1',
+            'hat0Up': '6', 'hat0Down': '7', 'hat0Left': '5', 'hat0Right': '4',
+            'axisUpValue': '-12288', 'axisUpAxis': '-1',
+            'axisDownValue': '12288', 'axisDownAxis': '+1',
+            'axisLeftValue': '-12288', 'axisLeftAxis': '-0',
+            'axisRightValue': '12288', 'axisRightAxis': '+0',
+        }
+        for sec in (
+            'gba.input.SDLB',
+            'gba.input-profile.Microsoft X-Box 360 pad 0',
+            'gba.input-profile.Steam Virtual Gamepad',
+        ):
+            if not config.has_section(sec):
+                config.add_section(sec)
+                for k, v in sdlb_map.items():
+                    config.set(sec, k, v)
+        with path.open('w', encoding='utf-8') as file: config.write(file, space_around_delimiters=False)
+        return ['mGBA 便携/全屏与 Steam Deck 手柄映射（SDLB）已写入']
 
 
 # ═══════════════════════════════════════════════

@@ -13,6 +13,8 @@ class CloudProviderId(str, Enum):
     BAIDU  = "baidu"
     QUARK  = "quark"
     CTFILE = "ctfile"
+    PAN123 = "123pan"
+    DIRECT = "direct"
 
 
 # ═══════════════════════════════════════════════

@@ -2,6 +2,7 @@
 
 ## 已完成
 
+- 0.5.4：189 项 Python 后端回归测试（含新增 `tests/test_cloud_providers.py`、`tests/test_pc_download_matching.py`、`tests/test_pc_download_recovery.py`、`tests/test_pc_integration.py`）、29 项前端回归测试（`tests/frontend.test.cjs`）、TypeScript 类型检查、单入口生产构建与公开仓库凭据检查全部通过。Steam Deck OLED（SteamOS / Decky v3.3.1）实机验证：`plugin_loader.service` 重启后 `DeckHarbor`（`PID 14874`）与 `aria2c`（`PID 14905`）正常运行，实测 `res_778`（《过山车之星》）目录 `notes` 密码 `123` 提取与 `7zz t` 校验通过、通用名 `PC.zip` 目录映射为 `Planet Coaster`，并实网验证 `38181`（《异星铁路》）HTTP 400 不重试及 `UserStatusFreezed` XML 原因探测准确；同步合入 `emulator_adapters.py` 的 Lime3DS `guid:0` 与 mGBA `SDLB` 手柄预设。
 - 0.5.3：新增 PS3/FC/MD 下载、分卷去重与 LSFG 防双 `%command%` 回归测试（7 项），模拟器库特性回归（27 项实机 Python 3.14）、前端回归（22 项）、TypeScript 类型检查、单入口生产构建与公开仓库凭据检查全部通过。Steam Deck OLED 实机全量目录核验：PS3 194/194、FC 1,475/1,475、MD 191/191 全部命中；真实天翼云 `download_start` 端到端测试 PS3（单包 `PS3CH001` 与 8 分卷 `PS3CH002`）、FC《敲冰块》、MD《悟空外传》全部成功；全部 10 个模拟器与 31 条快捷方式启动体检通过（`issues=0`）。
 - 0.5.2：107 项 Python 后端回归、22 项前端回归、TypeScript 类型检查、单入口生产构建与公开仓库凭据检查全部通过。Steam Deck OLED（SteamOS 3.9.5 / Decky v3.3.1）实机验证：全部 16 款已安装游戏同时具备竖版 `{appid}p.*` 与 Steam 首页 1 号位横向宽图 `{appid}.*`（16/16，`failed: 0`），通过 `SetCustomArtworkForApp(appid, ..., 3)` 实时推送 `咩咩启示录` / `极速骑行6` / `仁王3` / `塞尔达传说 智慧的再现` / `GT赛车` 宽图生效；`ActionGrid` 修复库内 `DECKHARBOR` 等 2 列按钮组的 2D 手柄方向键导航。
 

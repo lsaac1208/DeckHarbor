@@ -740,7 +740,7 @@ async def resolve_baidu_share(share_url: str, cookie: str) -> Tuple[ResolvedShar
         visited_dirs: set[str] = set()
         seen_file_ids: set[str] = set()
         dir_queue: deque[str] = deque()
-        files: List[ResolvedFile] = []
+        files: List[ShareFile] = []
 
         def consume_item(item: Any) -> None:
             if not isinstance(item, dict):
@@ -765,13 +765,12 @@ async def resolve_baidu_share(share_url: str, cookie: str) -> Tuple[ResolvedShar
             path = str(item.get("path") or "").strip()
             folder_path = str(os.path.dirname(path) or "/").strip() if path else ""
             files.append(
-                ResolvedFile(
+                ShareFile(
                     file_id=file_id,
                     name=name,
-                    size=size,
-                    is_folder=False,
+                    size_bytes=size,
+                    is_directory=False,
                     path=path,
-                    folder_path=folder_path,
                 )
             )
 
@@ -875,10 +874,13 @@ async def resolve_baidu_share(share_url: str, cookie: str) -> Tuple[ResolvedShar
                     break
                 page += 1
 
+        from cloud.models import CloudProviderId
         resolved = ResolvedShare(
+            provider=CloudProviderId.BAIDU,
             share_code=surl,
             share_id=str(int(share_id)),
-            pwd=str(pwd or ""),
+            access_code=str(pwd or ""),
+            title="",
             files=files,
         )
         return resolved, ctx

@@ -7,6 +7,7 @@ from typing import Protocol
 from .models import (
     CloudProviderId,
     CloudCredential,
+    ShareFile,
     ShareInfo,
     DirectLink,
     LoginState,
@@ -15,6 +16,8 @@ from .models import (
 
 class CloudProvider(Protocol):
     """所有云盘后端的统一接口。"""
+
+    requires_auth: bool
 
     # ── 身份 ──────────────────────────────
 
@@ -50,6 +53,18 @@ class CloudProvider(Protocol):
         """解析分享链接，返回文件列表。"""
         ...
 
+    async def list_share_files(
+        self,
+        share_id: str,
+        credential: CloudCredential,
+        *,
+        folder_id: str = "",
+        share_code: str = "",
+        access_code: str = "",
+    ) -> list[ShareFile]:
+        """列出分享内指定子目录的直接子项或展开文件列表。"""
+        ...
+
     # ── 直链 ──────────────────────────────
 
     async def fetch_direct_link(
@@ -57,6 +72,9 @@ class CloudProvider(Protocol):
         file_id: str,
         share_id: str,
         credential: CloudCredential,
+        *,
+        share_url: str = "",
+        access_code: str = "",
     ) -> DirectLink:
         """获取文件下载直链。"""
         ...
@@ -66,6 +84,9 @@ class CloudProvider(Protocol):
         file_id: str,
         share_id: str,
         credential: CloudCredential,
+        *,
+        share_url: str = "",
+        access_code: str = "",
     ) -> DirectLink:
         """刷新已过期的直链。"""
         ...

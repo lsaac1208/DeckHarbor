@@ -9,7 +9,7 @@ import { getLibraryFocusClassName } from "./GameCard";
 import { toaster } from "@decky/api";
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import type { CatalogItem, DownloadTask, PlayLaterItem } from "../api";
-import { downloadStart, downloadPoll, downloadCancel, playLaterList, playLaterAdd, playLaterRemove } from "../api";
+import { downloadStart, downloadPoll, downloadCancel, playLaterList, playLaterAdd, playLaterRemove, formatDownloadErrorMessage } from "../api";
 
 // ── selectableVariants 辅助函数 ──────────────────
 
@@ -258,7 +258,7 @@ function CloudInstallOverlay({ game, sourceRect, onClose, onStartDownload }: Ins
     if (installInFlight.current || closingRef.current) return;
     // variant 可能缺少 down_url/pwd，从 primary game 兜底
     const shareUrl = activeGame.down_url || game.down_url;
-    const fileName = activeGame.file_name || game.file_name || activeGame.title || game.title || "unknown";
+    const fileName = activeGame.file_name || game.file_name || "";
     const fileSize = activeGame.size_bytes || game.size_bytes || 0;
     const gameId = activeGame.game_id || game.game_id;
     const pwd = activeGame.pwd || game.pwd || "";
@@ -280,26 +280,28 @@ function CloudInstallOverlay({ game, sourceRect, onClose, onStartDownload }: Ins
         game_id: gameId,
         game_title: title,
         access_code: pwd,
+        openpath: String(activeGame.openpath || game.openpath || "").trim(),
+        platform,
       });
       if (r?.status === "success" && r.data) {
         onStartDownload(r.data, coverUrl);
         handleClose();
         return;
       } else {
-        const err = r?.message || "启动下载失败";
+        const err = formatDownloadErrorMessage(r?.message || "启动下载失败");
         setDownloadError(err);
         setDownloading(false);
         toaster.toast({ title: "启动失败", body: err, duration: 4000 });
       }
     } catch (e: any) {
-      const err = e?.message || String(e);
+      const err = formatDownloadErrorMessage(e?.message || String(e));
       setDownloadError(err);
       setDownloading(false);
       toaster.toast({ title: "错误", body: err, duration: 4000 });
     } finally {
       installInFlight.current = false;
     }
-  }, [activeGame, game, title, coverUrl, onStartDownload, handleClose]);
+  }, [activeGame, game, title, coverUrl, platform, onStartDownload, handleClose]);
 
   // ── 稍后再玩：快照 + 切换 ──
   const buildPlayLaterSnapshot = useCallback((): Partial<PlayLaterItem> => {

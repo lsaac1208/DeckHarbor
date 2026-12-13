@@ -85,6 +85,8 @@ def file_type(filename: str, platform: str = "") -> str:
         return "archive"
     if re.search(r"\.z[\d]{2,4}$", name):
         return "archive"
+    if re.search(r"\.\d{3,4}$", name):
+        return "archive"
 
     # ROM 优先（歧义格式 .iso .bin 等先按 ROM 处理）
     _, ext = os.path.splitext(name)
@@ -124,14 +126,24 @@ def needs_extraction(filename: str, platform: str = "") -> bool:
 
 # ── 文件名匹配 ─────────────────────────
 
+def _strip_known_ext(name: str) -> str:
+    """仅剥离已知归档、ROM、文档及可执行扩展名，保留版本号中的小数点。"""
+    base = name
+    for _ in range(2):
+        stem, ext = os.path.splitext(base)
+        if ext and (ext in _KNOWN_STRIP_EXTENSIONS or _SPLIT_EXT_RE.fullmatch(ext)):
+            base = stem
+        else:
+            break
+    return base
+
+
 def _normalize(name: str) -> str:
     """归一化文件名用于匹配。"""
     n = str(name or "").strip().lower()
     n = re.sub(r"\s+", " ", n)
     n = re.sub(r"[/｜|\\]+", " ", n)
-    # 去掉扩展名
-    base, _ = os.path.splitext(n)
-    return base.strip()
+    return _strip_known_ext(n).strip()
 
 
 def _collect_split_archive_parts(
@@ -177,93 +189,96 @@ def _collect_split_archive_parts(
     return result
 
 
+_DOCUMENT_EXTENSIONS = {".txt", ".docx", ".pdf", ".url", ".html", ".nfo", ".jpg", ".png", ".md"}
+_KNOWN_STRIP_EXTENSIONS = (
+    ARCHIVE_EXTENSIONS
+    | {ext for exts in ROM_EXTENSIONS.values() for ext in exts}
+    | _DOCUMENT_EXTENSIONS
+    | {".exe", ".appimage", ".bat", ".cmd", ".sh", ".msi", ".dmg", ".lnk"}
+)
+_SPLIT_EXT_RE = re.compile(r"\.(?:[zr]\d{2}|\d{3})")
+_MATCH_WORDS = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
+
+
+def _openpath_hints(openpath: str) -> Tuple[str, str]:
+    parts = [p.strip() for p in re.split(r"[/\\]+", openpath or "") if p.strip() not in ("", ".", "..")]
+    if not parts:
+        return "", ""
+    stem = os.path.splitext(parts[-1])[0].strip()
+    dir_hint = parts[0] if len(parts) > 1 else ""
+    return dir_hint, stem
+
+
+def _archive_family(name: str) -> str:
+    """同组分卷使用主文件名作键，主文件先出现时也能找到所有分卷。"""
+    name = name.lower()
+    base = _split_archive_base(name)
+    if not base:
+        return name
+    suffix = name[len(base):]
+    if suffix.startswith(".part"):
+        return base + os.path.splitext(name)[1]
+    if suffix.startswith(".z"):
+        return base + ".zip"
+    if suffix.startswith(".r"):
+        return base + ".rar"
+    return base
+
+
 def match_files(
     target_name: str,
     files: List[Dict[str, Any]],
     platform: str = "",
+    openpath: str = "",
 ) -> List[Dict[str, Any]]:
-    """从文件列表中匹配目标文件。返回匹配结果列表。
-
-    策略：
-    1. 精确匹配 → 若是分卷则展开所有分卷
-    2. 归一化后模糊匹配 → 若是分卷则展开所有分卷
-    3. 多文件分享 → 尝试匹配分卷
-    4. 单文件 → 直接返回
-    """
+    """按文件名、标题分段和启动路径匹配，返回同组的所有分卷。"""
     target = str(target_name or "").strip()
-    if not target or not files:
-        return []
-
-    # 排除目录
+    dir_hint, exe_stem = _openpath_hints(openpath)
+    hints = [h for h in (dir_hint, exe_stem) if h]
     non_dirs = [f for f in files if not _fget(f, "is_directory")]
     if not non_dirs:
-        non_dirs = files  # 全部是目录
+        return []
 
-    # 单文件 → 直接返回
-    if len(non_dirs) == 1:
-        return non_dirs
+    def filename(f):
+        return str(_fget(f, "name", "") or _fget(f, "file_name", "") or "")
 
-    target_norm = _normalize(target)
-    target_base = _normalize(os.path.basename(target))
+    if normalize_platform(platform) not in ROM_EXTENSIONS and any(
+        is_archive(filename(f)) or _split_archive_base(filename(f)) for f in non_dirs
+    ):
+        non_dirs = [f for f in non_dirs if os.path.splitext(filename(f))[1].lower() not in _DOCUMENT_EXTENSIONS]
 
-    def _maybe_expand_split(matched_file) -> List[Dict[str, Any]]:
-        """如果匹配到的文件是分卷压缩包的一部分，展开为所有分卷。"""
-        fname = _fget(matched_file, "name", _fget(matched_file, "file_name", ""))
-        base = _split_archive_base(str(fname))
-        if not base:
-            return [matched_file]
-        parts = _collect_split_archive_parts(base, str(fname), non_dirs)
-        if len(parts) >= 2:
-            return parts
-        return [matched_file]
-
-    # 策略 1：精确匹配
+    # 先按目录和主文件名分组，避免同名分卷跨游戏目录合并。
+    groups = {}
     for f in non_dirs:
-        if _fget(f, "name", "") == target or _fget(f, "file_name", "") == target:
-            return _maybe_expand_split(f)
+        parent = os.path.dirname(str(_fget(f, "path", "") or "").replace("\\", "/"))
+        key = (parent, _archive_family(filename(f)))
+        groups.setdefault(key, []).append(f)
+    if len(groups) == 1:
+        return next(iter(groups.values()))
 
-    # 策略 2：归一化匹配
-    best_score = 0
-    best_match = None
+    # 精确文件名优先，尤其是 ROM 译版和多盘游戏。
+    for group in groups.values():
+        if any(filename(f).lower() == target.lower() for f in group):
+            return group
 
-    for f in non_dirs:
-        fname = _fget(f, "name", _fget(f, "file_name", ""))
-        fnorm = _normalize(fname)
-        fbase = _normalize(os.path.basename(fname))
-
-        # 完全匹配
-        if target_norm == fnorm or target_base == fbase:
-            return _maybe_expand_split(f)
-
-        # 包含匹配
-        if target_norm in fnorm or fnorm in target_norm:
-            score = min(len(target_norm), len(fnorm)) / max(len(target_norm), len(fnorm))
+    candidates = [_normalize(_archive_family(t.strip())) for t in re.split(r"[/\\｜|]+", target)]
+    candidates.extend(_normalize(h) for h in hints)
+    best_score, best_group = 0.3, []
+    for candidate in dict.fromkeys(filter(None, candidates)):
+        words = set(_MATCH_WORDS.findall(candidate))
+        for (_, family), group in groups.items():
+            stem = _normalize(family)
+            if not stem:
+                continue
+            if stem == candidate:
+                return group
+            file_words = set(_MATCH_WORDS.findall(stem))
+            score = len(words & file_words) / max(1, len(words | file_words))
+            if candidate in stem or stem in candidate:
+                score = max(score, min(len(candidate), len(stem)) / max(len(candidate), len(stem)))
             if score > best_score:
-                best_score = score
-                best_match = f
-
-        # 关键词匹配（取文件名中的字母/数字部分）
-        target_words = set(re.findall(r"[a-z0-9]{3,}", target_norm))
-        file_words = set(re.findall(r"[a-z0-9]{3,}", fnorm))
-        common = target_words & file_words
-        if common:
-            score = len(common) / max(len(target_words | file_words), 1)
-            if score > best_score:
-                best_score = score
-                best_match = f
-
-    if best_match and best_score > 0.3:
-        return _maybe_expand_split(best_match)
-
-    # 策略 3：多文件 → 尝试匹配分卷
-    base = _split_archive_base(target)
-    if base:
-        parts = _collect_split_archive_parts(base, target, non_dirs)
-        if parts:
-            return parts
-
-    # 策略 4：回退，返回空让调用方决定
-    return []
+                best_score, best_group = score, group
+    return best_group
 
 
 def _split_archive_base(filename: str) -> str:
@@ -308,30 +323,58 @@ def _split_archive_base(filename: str) -> str:
 def match_folder(
     target_name: str,
     files: List[Dict[str, Any]],
+    openpath: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """从文件列表中匹配目标文件夹。"""
-    target = str(target_name or "").strip()
-    if not target:
-        return None
-
+    """优先匹配启动目录，再尝试文件名或中英文标题。"""
     dirs = [f for f in files if _fget(f, "is_directory")]
     if not dirs:
         return None
+    dir_hint, exe_stem = _openpath_hints(openpath)
+    raw_names = (
+        ([dir_hint] if dir_hint else [])
+        + [part.strip() for part in re.split(r"[/\\｜|]+", target_name or "") if part.strip()]
+        + ([exe_stem] if exe_stem else [])
+    )
+    names = list(dict.fromkeys(raw_names))
 
-    target_norm = _normalize(target)
+    # 1. 精确不区分大小写匹配
+    for name in names:
+        low = name.lower()
+        for d in dirs:
+            if str(_fget(d, "name", "")).strip().lower() == low:
+                return d
 
-    # 精确匹配
-    for d in dirs:
-        if _normalize(_fget(d, "name", "")) == target_norm:
-            return d
+    # 2. 归一化精确匹配
+    for name in names:
+        target = _normalize(name)
+        if not target:
+            continue
+        for d in dirs:
+            if _normalize(_fget(d, "name", "")) == target:
+                return d
 
-    # 包含匹配
-    for d in dirs:
-        dnorm = _normalize(_fget(d, "name", ""))
-        if target_norm in dnorm or dnorm in target_norm:
-            return d
-
-    return None
+    # 3. 评分最优匹配（要求子串或有效词交集，防止单字符或弱子串误命中）
+    best_score = 0.3
+    best_dir = None
+    for idx, name in enumerate(names):
+        target = _normalize(name)
+        if not target:
+            continue
+        twords = set(_MATCH_WORDS.findall(target))
+        for d in dirs:
+            dnorm = _normalize(_fget(d, "name", ""))
+            if not dnorm:
+                continue
+            dwords = set(_MATCH_WORDS.findall(dnorm))
+            score = len(twords & dwords) / max(1, len(twords | dwords))
+            if min(len(target), len(dnorm)) >= 2 and (target in dnorm or dnorm in target):
+                score = max(score, min(len(target), len(dnorm)) / max(len(target), len(dnorm)))
+            # 略微偏向靠前的候选名（目录提示/原标题优先于 exe 兜底）
+            rank_bonus = (len(names) - idx) * 1e-4
+            if score > 0.3 and (score + rank_bonus) > best_score:
+                best_score = score + rank_bonus
+                best_dir = d
+    return best_dir
 
 
 # ── 游戏分类 ───────────────────────────

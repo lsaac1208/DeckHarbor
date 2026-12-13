@@ -101,29 +101,61 @@ def _setup_loop_monitor() -> None:
         pass
 
 
-def _sanitize_for_socket(obj, _depth=0):
-    """递归清洗 surrogate 字符，保证可被 utf-8 编码写入 socket。
+_SOCKET_CREDENTIAL_PARAM_RE = re.compile(
+    r"(?i)(^|[?&;\s])(access_token|refresh_token|session_key|sessionkey|session_secret|bduss|stoken|authorization)=([^&\s\"'<>]+)"
+)
+_SOCKET_SECRET_PARAM_RE = re.compile(
+    r"(?i)(?:(^|[?&;\s])(access_token|refresh_token|session_key|sessionkey|session_secret|signature|x-amz-signature|x-amz-security-token|sig|sign|bduss|stoken|token|secret|password|passcode|pwd|authorization)|(^|[?&;])(p))=([^&\s\"'<>]+)"
+)
+_SOCKET_HEADER_SECRET_RE = re.compile(
+    r"(?i)(^|[\r\n\s,(])(cookie|authorization|accesstoken|x-auth-token)\s*:\s*([^\r\n]+)"
+)
+_SOCKET_URL_USERINFO_RE = re.compile(r"(https?://)([^\s/@:]+):([^\s/@]+)@")
 
-    os.walk 对中文/GBK 文件名会产生孤立 surrogate（如 \\udccc），
-    json 可序列化但 socket utf-8 写入会抛 'surrogates not allowed'。
-    这里把每个孤立 surrogate 替换为 '_'，其余字符原样保留。
 
-    安全措施：
-    - 递归深度限制防止恶意/循环数据结构导致栈溢出
-    - ASCII 快速路径避免不必要的字符扫描
-    """
+def _redact_socket_secret_match(m: re.Match) -> str:
+    prefix = m.group(1) if m.group(2) else (m.group(3) or "")
+    key = m.group(2) or m.group(4) or ""
+    return f"{prefix}{key}=[REDACTED]"
+
+
+def _redact_log_target(value: str) -> str:
+    """日志输出专用：移除 URL 查询参数、片段与账号密码，保留可排障主机与路径。"""
+    text = str(value or "").strip()
+    if text.lower().startswith(("http://", "https://")):
+        from urllib.parse import urlsplit
+        try:
+            parts = urlsplit(text)
+            host = parts.hostname or ""
+            port = f":{parts.port}" if parts.port else ""
+            safe = f"{parts.scheme}://{host}{port}{parts.path or '/'}"
+            return safe[:160]
+        except Exception:
+            pass
+    return _sanitize_for_socket(text)[:160]
+
+
+def _sanitize_for_socket(obj, _depth=0, _key=""):
+    """递归清洗 surrogate 字符与外泄的 URL 凭据，保证可被 utf-8 编码安全写入 socket。"""
     if _depth > 100:
         return str(obj)[:256] if isinstance(obj, str) else "[...]"
     if isinstance(obj, str):
-        if obj.isascii():
-            return obj
-        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in obj):
-            return ''.join('_' if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in obj)
-        return obj
+        s = obj
+        if not s.isascii() and any(0xD800 <= ord(ch) <= 0xDFFF for ch in s):
+            s = ''.join('_' if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in s)
+        if "=" in s or ":" in s:
+            s = _SOCKET_URL_USERINFO_RE.sub(r"\1[REDACTED]@", s)
+            # 目录条目下发给安装弹层的 down_url 需保留直链签名及公开密码参数，仍剥离会话令牌与凭据头。
+            if _key == "down_url":
+                s = _SOCKET_CREDENTIAL_PARAM_RE.sub(r"\1\2=[REDACTED]", s)
+            else:
+                s = _SOCKET_SECRET_PARAM_RE.sub(_redact_socket_secret_match, s)
+            s = _SOCKET_HEADER_SECRET_RE.sub(r"\1\2: [REDACTED]", s)
+        return s
     if isinstance(obj, dict):
-        return {k: _sanitize_for_socket(v, _depth + 1) for k, v in obj.items()}
+        return {k: _sanitize_for_socket(v, _depth + 1, str(k or "").lower()) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return [_sanitize_for_socket(v, _depth + 1) for v in obj]
+        return [_sanitize_for_socket(v, _depth + 1, _key) for v in obj]
     return obj
 
 def _fix_fs_path(path_str: str) -> str:
@@ -499,12 +531,14 @@ def _wrap_text(text: str, max_chars: int) -> list:
 
 
 def _safe_path_component(value: str, fallback: str = "item") -> str:
-    """清洗路径片段，避免非法字符和过长目录名。"""
+    """清洗路径片段，避免非法字符、目录穿越和过长目录名。"""
     import re
-    text = str(value or "").strip().replace("\\", "/").split("/")[-1]
-    text = re.sub(r'[\x00-\x1f<>:"|?*]+', " ", text)
-    text = re.sub(r"\s+", " ", text).strip(" .")
-    return text[:80] or fallback
+    def _clean(raw: str) -> str:
+        text = str(raw or "").strip().replace("\\", "/").split("/")[-1]
+        text = re.sub(r'[\x00-\x1f<>:"|?*]+', " ", text)
+        text = re.sub(r"\s+", " ", text).strip(" .")
+        return "" if text in ("", ".", "..") else text[:80]
+    return _clean(value) or _clean(fallback) or "item"
 
 
 def _archive_display_name(path_or_name: str) -> str:
@@ -522,24 +556,62 @@ def _archive_display_name(path_or_name: str) -> str:
     return name or os.path.basename(str(path_or_name or ""))
 
 
+_GENERIC_ARCHIVE_NAMES = frozenset({
+    "pc", "game", "setup", "install", "data", "pack", "download", "archive", "disk", "cd",
+})
+_ARCHIVE_NOTE_PWD_RE = re.compile(
+    r"(?:压缩包密码|解压密码|提取密码|archive\s*password|unzip\s*password|(?<![不无没])密码(?=\s*[:：=]))\s*[:：=]?\s*([!-~\u4e00-\u9fff]+)",
+    re.I,
+)
+_EMPTY_PWD_MARKERS = frozenset({"", "无", "无密码", "没有", "none", "null", "n/a", "-"})
+
+
+def _extract_archive_password_candidates(*texts: str) -> list[str]:
+    """从目录备注等文本中提取压缩包解压密码候选列表，跳过“无”等占位词。"""
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in texts:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        for match in _ARCHIVE_NOTE_PWD_RE.finditer(text):
+            pwd = str(match.group(1) or "").strip()
+            # 备注中经常出现 “压缩包密码：123 | 访问码缺失...” 或带全角分隔符，截断分隔符后部分
+            pwd = re.split(r"[|｜,，;；)）\]】]", pwd, maxsplit=1)[0].strip()
+            if pwd.lower() in _EMPTY_PWD_MARKERS or pwd in seen:
+                continue
+            seen.add(pwd)
+            found.append(pwd)
+    return found
+
+
 def _build_extract_dir_name(task: dict, archive_file: str) -> str:
     """生成英文安装目录名（不用 game_id 命名）。
 
     优先级: 压缩包英文名 > 英文标题 (title_en) > game_id 兜底
-    避免中文目录名以确保模拟器/Proton 兼容性。
+    避免中文目录名以确保模拟器/Proton 兼容性；若归档名为通用占位名（如 PC.zip）则优先英文标题。
     """
     archive_name = _archive_display_name(archive_file)
     title_en = str(task.get("game_title_en", "") or "").strip()
 
-    # 1. 压缩包名是纯 ASCII（英文/数字）→ 直接使用
-    if archive_name and all(ord(c) < 128 for c in archive_name) and not archive_name.isdigit():
+    # 1. 压缩包名是纯 ASCII 且非通用占位名（如 PC.zip / game.zip）→ 直接使用
+    if (
+        archive_name
+        and archive_name.lower() not in _GENERIC_ARCHIVE_NAMES
+        and all(ord(c) < 128 for c in archive_name)
+        and not archive_name.isdigit()
+    ):
         return _safe_path_component(archive_name, fallback="game")
 
     # 2. 英文标题
     if title_en and all(ord(c) < 128 for c in title_en):
         return _safe_path_component(title_en, fallback="game")
 
-    # 3. 兜底 game_id
+    # 3. 退回纯 ASCII 压缩包名
+    if archive_name and all(ord(c) < 128 for c in archive_name) and not archive_name.isdigit():
+        return _safe_path_component(archive_name, fallback="game")
+
+    # 4. 兜底 game_id
     game_id = str(task.get("game_id", "") or "").strip()
     if game_id:
         return _safe_path_component(game_id, fallback="game")
@@ -1077,6 +1149,11 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         self._platform_cache: dict[str, list[dict]] = {}  # platform → games 内存缓存
         self._downloads: dict[str, dict] = {}   # task_id → download state
         self._engine: Optional[DownloadEngine] = None
+        self._tianyi = None
+        self._baidu = None
+        self._providers: dict = {}
+        self._download_store = None
+        self._download_coordinator = None
         self._cached_login: dict | None = None  # 持久化登录状态缓存
         self._cached_login_checked_at = 0.0
         self._login_refresh_generation = 0
@@ -1192,10 +1269,17 @@ class Plugin(LibraryFeatures, CatalogFeatures):
 
         # 云盘子系统
         try:
-            from cloud import SessionStore, SessionManager, TianyiCloudProvider, CloudProviderId
+            from cloud import (
+                PROVIDER_CLASSES,
+                CloudProviderId,
+                SessionManager,
+                SessionStore,
+            )
             self._store = SessionStore(os.path.join(sd, "credentials.json"))
             self._session_mgr = SessionManager(self._store)
-            self._tianyi = TianyiCloudProvider()
+            self._providers = {pid: cls() for pid, cls in PROVIDER_CLASSES.items()}
+            self._tianyi = self._providers[CloudProviderId.TIANYI]
+            self._baidu = self._providers[CloudProviderId.BAIDU]
             self._ok = True
             decky.logger.info("cloud ready")
         except Exception as e:
@@ -1244,6 +1328,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
     async def _unload(self):
         started = time.monotonic()
         self._unloading = True
+        self._persist_downloads()
         self._http_ok = False
         tasks = set(self._background_tasks)
         for task in tasks:
@@ -1450,6 +1535,261 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         except Exception as e:
             return _err(str(e))
 
+    # ── 统一云盘凭证状态 / 保存 / 清除 RPC ──
+
+    def _credential_store(self):
+        store = getattr(self, "_store", None)
+        if store is None and getattr(self, "_session_mgr", None) is not None:
+            store = getattr(self._session_mgr, "_store", None)
+        return store
+
+    async def _bounded_check_login(
+        self,
+        prov,
+        cred,
+        pid,
+        *,
+        timeout: float = 4.0,
+        default_account: str = "",
+        timeout_msg: str = "校验超时",
+    ) -> tuple[bool, str, str]:
+        from cloud_download import format_cloud_error
+
+        try:
+            state = await asyncio.wait_for(prov.check_login(cred), timeout=timeout)
+            return (
+                bool(state.logged_in),
+                str(state.account_name or default_account),
+                str(state.message or ""),
+            )
+        except asyncio.TimeoutError:
+            return False, default_account, timeout_msg
+        except Exception as exc:
+            return False, default_account, format_cloud_error(exc, pid)
+
+    async def _provider_credential_status(self, pid) -> dict:
+        from cloud.errors import LoginExpiredError
+        from cloud.models import CloudCredential, CloudProviderId
+        from cloud_download import format_cloud_error
+
+        prov = self._get_cloud_provider(pid)
+        requires_auth = bool(getattr(prov, "requires_auth", pid in (
+            CloudProviderId.TIANYI, CloudProviderId.BAIDU, CloudProviderId.QUARK,
+        )))
+        status: dict = {
+            "provider": pid.value,
+            "requires_auth": requires_auth,
+            "logged_in": False,
+            "account_name": "",
+            "message": "",
+        }
+        if not self._ok or not getattr(self, "_session_mgr", None) or prov is None:
+            status["message"] = "云盘子系统未就绪"
+            return status
+
+        store = self._credential_store()
+        cred = store.load(pid) if store is not None else None
+
+        if pid == CloudProviderId.DIRECT:
+            alist_url = str((cred.raw_extra or {}).get("alist_url", "") or "").strip() if cred else ""
+            status["alist_url"] = alist_url
+            status["has_token"] = bool(cred and (cred.access_token or cred.cookie))
+            if not alist_url:
+                status.update(logged_in=True, account_name="HTTP / OpenList 直链", message="已就绪")
+                return status
+            ok_flag, acct, msg = await self._bounded_check_login(
+                prov, cred, pid, default_account="OpenList / AList", timeout_msg="OpenList 连接校验超时",
+            )
+            status.update(logged_in=ok_flag, account_name=acct, message=msg or ("已连接" if ok_flag else "连接失败"))
+            return status
+
+        if pid in (CloudProviderId.PAN123, CloudProviderId.CTFILE):
+            if pid == CloudProviderId.PAN123:
+                status["has_token"] = bool(cred and cred.access_token)
+            ok_flag, acct, msg = await self._bounded_check_login(
+                prov, cred or CloudCredential(pid, ""), pid, timeout_msg="状态校验超时",
+            )
+            status.update(logged_in=ok_flag, account_name=acct, message=msg or "免登录公开分享")
+            return status
+
+        if pid == CloudProviderId.TIANYI:
+            cached = getattr(self, "_cached_login", None)
+            if isinstance(cached, dict) and cached:
+                status.update(
+                    logged_in=bool(cached.get("logged_in", False)),
+                    account_name=str(cached.get("account_name", "") or ""),
+                    message=str(cached.get("message", "") or ""),
+                )
+                return status
+            try:
+                valid = await asyncio.wait_for(self._session_mgr.ensure_valid(prov), timeout=4.0)
+                status.update(logged_in=True, account_name=str(valid.account_name or ""), message="ok")
+            except asyncio.TimeoutError:
+                status["message"] = "登录校验超时"
+            except LoginExpiredError:
+                status["message"] = "未登录"
+            except Exception as exc:
+                status["message"] = format_cloud_error(exc, pid)
+            return status
+
+        missing_msgs = {
+            CloudProviderId.BAIDU: ("access_token", "未授权", "授权校验超时", "已授权", "未授权"),
+            CloudProviderId.QUARK: ("cookie", "未配置 Cookie", "夸克校验超时", "已登录", "Cookie 已过期"),
+        }
+        if pid in missing_msgs:
+            attr, empty_msg, tout_msg, ok_msg, bad_msg = missing_msgs[pid]
+            has_cred = bool(cred and getattr(cred, attr, ""))
+            if pid == CloudProviderId.QUARK:
+                status["has_cookie"] = has_cred
+            if not has_cred:
+                status["message"] = empty_msg
+                return status
+            ok_flag, acct, msg = await self._bounded_check_login(prov, cred, pid, timeout_msg=tout_msg)
+            status.update(logged_in=ok_flag, account_name=acct, message=msg or (ok_msg if ok_flag else bad_msg))
+            return status
+
+        return status
+
+    async def cloud_provider_status(self, payload=None, provider: str = "") -> dict:
+        """查询多网盘及 OpenList 凭证状态（绝不返回 cookie / access_token 原文）。"""
+        from cloud.models import CloudProviderId
+
+        if isinstance(payload, dict):
+            provider = str(payload.get("provider", provider) or "").strip().lower()
+        else:
+            provider = str(provider or "").strip().lower()
+
+        if provider:
+            try:
+                pid = CloudProviderId(provider)
+            except ValueError:
+                return _err(f"不支持的云盘类型: {provider}")
+            status = await self._provider_credential_status(pid)
+            return _ok({"providers": {pid.value: status}})
+
+        results = await asyncio.gather(*(self._provider_credential_status(pid) for pid in CloudProviderId))
+        return _ok({"providers": {item["provider"]: item for item in results}})
+
+    async def cloud_save_credential(self, payload=None) -> dict:
+        """校验并保存网盘或 OpenList 凭证，仅返回脱敏状态。"""
+        from cloud.direct.provider import clean_url
+        from cloud.models import CloudCredential, CloudProviderId
+        from cloud_download import format_cloud_error, is_alist_url_match
+
+        if not self._ok or not getattr(self, "_session_mgr", None):
+            return _err("云盘子系统未就绪")
+        data = payload if isinstance(payload, dict) else {}
+        provider_raw = str(data.get("provider", "") or "").strip().lower()
+        try:
+            pid = CloudProviderId(provider_raw)
+        except ValueError:
+            return _err(f"不支持的云盘类型: {provider_raw or 'unknown'}")
+
+        prov = self._get_cloud_provider(pid)
+        if prov is None:
+            return _err("网盘服务未就绪")
+        store = self._credential_store()
+        save_fn = getattr(self._session_mgr, "save", None) or getattr(store, "save", None)
+        if save_fn is None:
+            return _err("凭证存储未就绪")
+
+        cookie = str(data.get("cookie", "") or "").strip()
+        token = str(data.get("access_token", "") or "").strip()
+        raw_alist_url = str(data.get("alist_url", "") or "").strip()
+        if any(any(c in val for c in ("\r", "\n", "\x00")) for val in (cookie, token, raw_alist_url)):
+            return _err("凭证或地址包含非法控制字符")
+
+        if pid == CloudProviderId.QUARK:
+            if not cookie:
+                return _err("请输入夸克网盘 Cookie")
+            candidate = CloudCredential(provider=pid, cookie=cookie)
+            fail_fallback = "夸克网盘 Cookie 无效或已过期"
+            ok_fallback = "已保存"
+        elif pid == CloudProviderId.DIRECT:
+            if not raw_alist_url:
+                return _err("请输入 OpenList / AList 服务地址")
+            cleaned_alist = clean_url(raw_alist_url).rstrip("/")
+            if not cleaned_alist:
+                return _err("OpenList / AList 地址无效，请使用合法的 http(s):// 地址")
+            if not token and store is not None:
+                prev = store.load(CloudProviderId.DIRECT)
+                prev_alist = str((prev.raw_extra or {}).get("alist_url", "") or "").strip() if prev else ""
+                if (
+                    prev and prev.access_token and prev_alist
+                    and is_alist_url_match(cleaned_alist, prev_alist)
+                    and is_alist_url_match(prev_alist, cleaned_alist)
+                ):
+                    token = prev.access_token
+            candidate = CloudCredential(provider=pid, cookie="", access_token=token, raw_extra={"alist_url": cleaned_alist})
+            fail_fallback = "OpenList / AList 连接或 Token 验证失败"
+            ok_fallback = "已连接"
+        elif pid == CloudProviderId.PAN123:
+            if not token:
+                return _err("请输入 123云盘 Access Token")
+            candidate = CloudCredential(provider=pid, cookie="", access_token=token)
+            fail_fallback = "123云盘 Token 无效或已过期"
+            ok_fallback = "已保存"
+        else:
+            return _err(f"{pid.value} 请使用专用登录方式")
+
+        try:
+            state = await asyncio.wait_for(prov.check_login(candidate), timeout=8.0)
+        except asyncio.TimeoutError:
+            return _err(f"{pid.value} 校验超时，请检查网络后重试")
+        except Exception as exc:
+            decky.logger.warning("cloud_save_credential(%s) failed (%s)", pid.value, type(exc).__name__)
+            return _err(format_cloud_error(exc, pid))
+        if not state.logged_in:
+            return _err(str(state.message or fail_fallback))
+
+        saved = CloudCredential(
+            provider=pid,
+            cookie=candidate.cookie,
+            access_token=candidate.access_token,
+            account_name=str(state.account_name or ("OpenList / AList" if pid == CloudProviderId.DIRECT else "")),
+            raw_extra=dict(candidate.raw_extra or {}),
+        )
+        save_fn(saved)
+        resp: dict = {
+            "provider": pid.value,
+            "requires_auth": bool(getattr(prov, "requires_auth", pid == CloudProviderId.QUARK)),
+            "logged_in": True,
+            "account_name": saved.account_name,
+            "message": str(state.message or ok_fallback),
+        }
+        if pid == CloudProviderId.DIRECT:
+            resp["alist_url"] = saved.raw_extra["alist_url"]
+            resp["has_token"] = bool(token)
+        elif pid == CloudProviderId.QUARK:
+            resp["has_cookie"] = True
+        elif pid == CloudProviderId.PAN123:
+            resp["has_token"] = True
+        return _ok(resp)
+
+    async def cloud_clear_credential(self, payload=None) -> dict:
+        """清除指定网盘或 OpenList 凭证并返回最新脱敏状态。"""
+        from cloud.models import CloudProviderId
+
+        if not self._ok or not getattr(self, "_session_mgr", None):
+            return _err("云盘子系统未就绪")
+        data = payload if isinstance(payload, dict) else {}
+        provider_raw = str(data.get("provider", "") or "").strip().lower()
+        try:
+            pid = CloudProviderId(provider_raw)
+        except ValueError:
+            return _err(f"不支持的云盘类型: {provider_raw or 'unknown'}")
+
+        store = self._credential_store()
+        delete_fn = getattr(self._session_mgr, "delete", None) or getattr(store, "delete", None)
+        if delete_fn is None:
+            return _err("凭证存储未就绪")
+        delete_fn(pid)
+        if pid == CloudProviderId.TIANYI:
+            self._invalidate_login_refresh()
+            self._set_cached_login(self._empty_login_state("已退出"))
+        status = await self._provider_credential_status(pid)
+        return _ok(status)
+
     async def tianyi_resolve_share(self, share_url: str = "", access_code: str = ""):
         if not self._ok:
             return _err("云盘子系统中未就绪")
@@ -1606,6 +1946,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             "validity": str(g.get("validity", "")),
             "install_size_text": str(g.get("install_size_text", "")),
             "install_size_bytes": _try_int(g.get("install_size_bytes")),
+            "openpath": str(g.get("openpath", "")),
         }
         for field in ("source_id", "source_name", "source_url", "source_item_id", "action_url", "acquisition", "acquisition_note", "summary", "license", "creator", "verified_at"):
             if g.get(field):
@@ -1685,8 +2026,154 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             return ""
         return "http://127.0.0.1:20065/proxy/cover?" + "&".join(params)
 
+    def _get_download_coordinator(self):
+        coord = getattr(self, "_download_coordinator", None)
+        if coord is None:
+            from download_queue import RollingDownloadCoordinator
+            coord = RollingDownloadCoordinator()
+            self._download_coordinator = coord
+        return coord
+
+    def _persist_downloads(self) -> None:
+        store = getattr(self, "_download_store", None)
+        if store is None:
+            return
+        try:
+            store.save(self._downloads)
+        except Exception as e:
+            decky.logger.warning("persist downloads failed: %s", e)
+
+    @staticmethod
+    def _task_response(task: dict) -> dict:
+        from download_queue import sanitize_task
+        return sanitize_task(task)
+
+    def _lookup_catalog_entry(self, game_id: str) -> dict:
+        gid = str(game_id or "").strip()
+        if not gid:
+            return {}
+        for item in getattr(self, "_catalog_items", ()) or ():
+            if str(item.get("game_id", "")).strip() == gid:
+                return item
+        return {}
+
+    def _get_baidu_provider(self):
+        baidu = getattr(self, "_baidu", None)
+        if baidu is not None:
+            return baidu
+        try:
+            from cloud import BaiduOpenApiProvider
+            baidu = BaiduOpenApiProvider()
+            self._baidu = baidu
+            return baidu
+        except Exception:
+            return None
+
+    def _cloud_provider_map(self) -> dict:
+        from cloud import PROVIDER_CLASSES, CloudProviderId
+
+        providers = dict(getattr(self, "_providers", None) or {})
+        tianyi = getattr(self, "_tianyi", None)
+        if tianyi is not None:
+            providers[CloudProviderId.TIANYI] = tianyi
+        elif CloudProviderId.TIANYI not in providers:
+            providers[CloudProviderId.TIANYI] = None
+        baidu = getattr(self, "_baidu", None)
+        if baidu is not None:
+            providers[CloudProviderId.BAIDU] = baidu
+        elif CloudProviderId.BAIDU not in providers:
+            providers[CloudProviderId.BAIDU] = self._get_baidu_provider()
+        for pid, cls in PROVIDER_CLASSES.items():
+            if pid not in providers:
+                try:
+                    providers[pid] = cls()
+                except Exception:
+                    pass
+        return providers
+
+    def _get_cloud_provider(self, provider_id):
+        from cloud import get_provider
+        from cloud.models import CloudProviderId
+
+        if not isinstance(provider_id, CloudProviderId):
+            provider_id = CloudProviderId(str(provider_id or "").strip().lower())
+        if provider_id == CloudProviderId.TIANYI:
+            return getattr(self, "_tianyi", None)
+        if provider_id == CloudProviderId.BAIDU:
+            return self._get_baidu_provider()
+        providers = getattr(self, "_providers", None)
+        if isinstance(providers, dict) and providers.get(provider_id) is not None:
+            return providers[provider_id]
+        try:
+            prov = get_provider(provider_id)
+        except Exception:
+            return None
+        if not isinstance(providers, dict):
+            self._providers = {}
+        self._providers[provider_id] = prov
+        return prov
+
+    def _link_fetcher_for_task(self, task: dict):
+        from cloud.errors import DirectLinkRateLimited, LoginExpiredError, ShareAccessDeniedError, ShareNotFoundError
+        from cloud.models import CloudProviderId
+        from cloud_download import configured_alist_url, detect_provider_id, format_cloud_error, resolve_provider_credential
+
+        task_share_url = str(task.get("share_url", "") or "").strip()
+        task_access_code = str(task.get("archive_password", "") or "").strip()
+        task_provider = str(task.get("provider", "") or "").strip().lower()
+
+        async def _fetch(item: dict, *, refresh: bool = False):
+            raw_provider = str(item.get("provider", "") or task_provider).strip().lower()
+            item_share_url = str(item.get("share_url", "") or task_share_url).strip()
+            item_access_code = str(item.get("access_code", "") or task_access_code).strip()
+            if not raw_provider and item_share_url:
+                try:
+                    alist_url = configured_alist_url(getattr(self, "_session_mgr", None))
+                    raw_provider = detect_provider_id(item_share_url, alist_url=alist_url).value
+                except Exception:
+                    raw_provider = CloudProviderId.TIANYI.value
+            try:
+                pid = CloudProviderId(raw_provider)
+            except ValueError:
+                pid = CloudProviderId.TIANYI
+            provider = self._get_cloud_provider(pid)
+            session_mgr = getattr(self, "_session_mgr", None)
+            if provider is None or session_mgr is None:
+                raise LoginExpiredError(format_cloud_error(LoginExpiredError("未登录"), pid))
+
+            try:
+                cred = await resolve_provider_credential(session_mgr, provider, share_url=item_share_url)
+            except LoginExpiredError as exc:
+                raise LoginExpiredError(format_cloud_error(exc, pid)) from exc
+
+            try:
+                fn = provider.refresh_direct_link if refresh and hasattr(provider, "refresh_direct_link") else provider.fetch_direct_link
+                if pid == CloudProviderId.TIANYI:
+                    return await fn(
+                        file_id=str(item.get("file_id", "")),
+                        share_id=str(item.get("share_id", "")),
+                        credential=cred,
+                    )
+                return await fn(
+                    file_id=str(item.get("file_id", "")),
+                    share_id=str(item.get("share_id", "")),
+                    credential=cred,
+                    share_url=item_share_url,
+                    access_code=item_access_code,
+                )
+            except LoginExpiredError as exc:
+                raise LoginExpiredError(format_cloud_error(exc, pid)) from exc
+            except DirectLinkRateLimited as exc:
+                raise DirectLinkRateLimited(format_cloud_error(exc, pid)) from exc
+            except ShareAccessDeniedError as exc:
+                raise ShareAccessDeniedError(format_cloud_error(exc, pid)) from exc
+            except ShareNotFoundError as exc:
+                raise ShareNotFoundError(format_cloud_error(exc, pid)) from exc
+
+        return _fetch
+
     async def _init_downloads(self):
-        """Start Python aria2 and keep the native extraction engine available."""
+        """Start Python aria2, restore persisted download queue, and keep extract ready."""
         global _rust_download
         _rust_download = False
         if _core:
@@ -1697,13 +2184,33 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             except Exception as e:
                 decky.logger.warning("extract engine init failed: %s", e)
 
+        active_gids = set()
+        paused_gids = set()
+        try:
+            from download_queue import DownloadTaskStore
+            store = DownloadTaskStore(os.path.join(_state_dir(), "download_tasks.json"))
+            self._download_store = store
+            restored = store.load()
+            for tid, task in restored.items():
+                self._downloads.setdefault(tid, task)
+            active_gids = store.extract_active_gids(self._downloads)
+            paused_gids = store.extract_paused_gids(self._downloads)
+            if restored:
+                self._persist_downloads()
+                decky.logger.info("restored %d persisted download task(s)", len(restored))
+        except Exception as e:
+            decky.logger.warning("download store init failed: %s", e)
+
         try:
             if self._engine:
-                active_gids = set()
                 for task in self._downloads.values():
-                    if task.get("status") in {"pending", "resolving", "downloading", "paused"}:
-                        active_gids.update(gid for gid in (task.get("gids") or [task.get("gid")]) if gid)
-                await self._engine.start(active_gids)
+                    st = str(task.get("status", "") or "").lower()
+                    if st in {"pending", "resolving", "downloading", "paused"}:
+                        gids = [gid for gid in (task.get("gids") or [task.get("gid")]) if gid]
+                        active_gids.update(gids)
+                        if st == "paused":
+                            paused_gids.update(gids)
+                await self._engine.start(active_gids, paused_gids=paused_gids)
                 decky.logger.info("download engine (Python) ready")
         except Exception as e:
             decky.logger.warning("download engine (Python) init failed: %s", e)
@@ -1712,7 +2219,8 @@ class Plugin(LibraryFeatures, CatalogFeatures):
 
     async def download_start(self, payload=None, share_url: str = "", file_id: str = "",
                              file_name: str = "", file_size: int = 0, game_id: str = "",
-                             game_title: str = "", access_code: str = ""):
+                             game_title: str = "", access_code: str = "",
+                             openpath: str = "", platform: str = ""):
         share_url = str(payload.get("share_url", share_url) if isinstance(payload, dict) else str(share_url or ""))
         file_id = str(payload.get("file_id", file_id) if isinstance(payload, dict) else str(file_id or ""))
         file_name = str(payload.get("file_name", file_name) if isinstance(payload, dict) else str(file_name or ""))
@@ -1720,8 +2228,18 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         game_id = str(payload.get("game_id", game_id) if isinstance(payload, dict) else str(game_id or ""))
         game_title = str(payload.get("game_title", game_title) if isinstance(payload, dict) else str(game_title or ""))
         access_code = str(payload.get("access_code", access_code) if isinstance(payload, dict) else str(access_code or ""))
+        openpath = str(payload.get("openpath", openpath) if isinstance(payload, dict) else str(openpath or "")).strip()
+        platform = str(payload.get("platform", platform) if isinstance(payload, dict) else str(platform or "")).strip()
 
-        if not share_url or not file_name:
+        catalog_entry = self._lookup_catalog_entry(game_id)
+        if not openpath:
+            openpath = str(catalog_entry.get("openpath", "") or "").strip()
+        if not platform:
+            platform = str(catalog_entry.get("platform", "") or "").strip()
+        title_en = str(catalog_entry.get("title_en", "") or "").strip()
+        cover_url = self._catalog_item_cover(catalog_entry) if catalog_entry and hasattr(self, "_catalog_item_cover") else ""
+
+        if not share_url or not (file_name or game_title or openpath):
             decky.logger.error("download_start: missing share URL or file name")
             return _err("参数不足")
         if not self._ok:
@@ -1745,274 +2263,215 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 break
 
         if is_multi_disc and disc_variants:
-            # 所有盘共享同一个分享链接 → 解析一次，下载全部匹配文件
             download_dir = self._get_dl_dir()
             os.makedirs(download_dir, exist_ok=True)
 
-            # 收集所有盘的文件名和密码
             all_disc_names: list[str] = []
-            all_disc_sizes: list[int] = []
-            disc_pwd = access_code if access_code else "oldmanemu.net"
-
+            missing_variant_names = False
             for i, disc in enumerate(disc_variants):
-                disc_name = str(disc.get("file_name", "")).strip()
-                disc_size = _try_int(disc.get("size_bytes", 0))
+                raw_name = disc.get("file_name")
+                disc_name = str(raw_name).strip() if raw_name is not None else ""
                 if disc_name:
                     all_disc_names.append(disc_name)
-                    all_disc_sizes.append(disc_size)
                     decky.logger.info("download_start: disc %d/%d %s", i+1, len(disc_variants), disc_name)
+                else:
+                    missing_variant_names = True
 
-            if not all_disc_names:
-                decky.logger.error("download_start: multi-disc empty names, game_id=%s", game_id)
-                return _err("多盘文件名为空")
+            if not all_disc_names or missing_variant_names:
+                decky.logger.error("download_start: multi-disc incomplete names, game_id=%s", game_id)
+                return _err("多盘分盘文件名不完整")
 
-            # 清理旧的 .aria2 控制文件
-            for _dn in all_disc_names:
-                _af = os.path.join(download_dir, _dn + ".aria2")
-                if os.path.exists(_af):
-                    os.remove(_af)
-                    decky.logger.info("download_start: cleaned stale aria2 file %s", _af)
+            from cloud.models import CloudProviderId
+            from cloud_download import configured_alist_url, detect_provider_id, format_cloud_error, resolve_provider_credential
+            from download_queue import build_file_items, target_disk_path
 
-            # 解析一次分享链接，获取所有文件
+            provider_id = None
             try:
-                cred = await self._session_mgr.ensure_valid(self._tianyi)
-                resolved = await self._tianyi.resolve_share(share_url, cred, access_code=access_code)
+                alist_url = configured_alist_url(self._session_mgr)
+                provider_id = detect_provider_id(share_url, alist_url=alist_url)
+                provider = self._get_cloud_provider(provider_id)
+                if provider is None:
+                    raise RuntimeError("网盘服务未就绪")
+                cred = await resolve_provider_credential(self._session_mgr, provider, share_url=share_url)
+                resolved = await provider.resolve_share(share_url, cred, access_code=access_code)
                 all_files = [f for f in resolved.files if not f.is_directory]
                 if not all_files:
                     decky.logger.error("download_start: multi-disc share contains no files")
                     return _err("分享内没有可下载文件")
             except Exception as e:
                 decky.logger.error("download_start: multi-disc share resolution failed (%s)", type(e).__name__)
-                return _err(str(e))
+                return _err(format_cloud_error(e, provider_id))
 
-            # 匹配所有盘文件（兼容 MB/Mb 大小写差异及归一化回退）
-            from install_pipeline import match_files as _match_disc_files
-            dl_urls, dl_names, dl_sizes = [], [], []
-            total_size = 0
+            from install_pipeline import _normalize as _norm_name
+            matched_discs = []
+            missing_discs = []
+            seen_ids = set()
             for disc_name in all_disc_names:
+                remaining_files = [f for f in all_files if f.file_id not in seen_ids]
                 target = None
-                for f in all_files:
+                for f in remaining_files:
                     if f.name == disc_name:
                         target = f
                         break
                 if not target:
                     disc_lower = disc_name.lower()
-                    for f in all_files:
+                    for f in remaining_files:
                         if str(f.name or "").lower() == disc_lower:
                             target = f
                             break
                 if not target:
-                    matched_disc = _match_disc_files(disc_name, all_files)
-                    if matched_disc:
-                        target = matched_disc[0]
+                    disc_norm = _norm_name(disc_name)
+                    if disc_norm:
+                        for f in remaining_files:
+                            if _norm_name(f.name) == disc_norm:
+                                target = f
+                                break
                 if not target:
                     decky.logger.warning("download_start: disc file not found: %s", disc_name)
+                    missing_discs.append(disc_name)
                     continue
-                try:
-                    link = await self._tianyi.fetch_direct_link(
-                        file_id=target.file_id, share_id=resolved.share_id, credential=cred)
-                    u = str(link.url or "").strip()
-                    if u:
-                        dl_urls.append(u)
-                        dl_names.append(target.name)
-                        dl_sizes.append(target.size_bytes)
-                        total_size += target.size_bytes
-                except Exception as e:
-                    decky.logger.warning("download_start: fetch link failed for %s: %s", disc_name, e)
+                seen_ids.add(target.file_id)
+                matched_discs.append(target)
 
-            if not dl_urls:
-                decky.logger.error("download_start: all disc direct links failed")
-                return _err("所有盘直链获取失败")
+            if not matched_discs:
+                decky.logger.error("download_start: all disc files failed to match")
+                return _err("所有盘文件匹配失败")
+            if missing_discs or len(matched_discs) != len(disc_variants):
+                decky.logger.error("download_start: missing discs %s", missing_discs)
+                return _err(f"多盘文件未找全（缺少：{'、'.join(missing_discs[:5])}）")
 
+            disc_pwd = access_code or getattr(resolved, "access_code", "") or ""
+            dl_names = [f.name for f in matched_discs]
+            dl_sizes = [int(getattr(f, "size_bytes", 0) or 0) for f in matched_discs]
+            total_size = sum(dl_sizes)
             decky.logger.info("download_start: multi-disc, %d/%d files matched, total=%d",
-                              len(dl_urls), len(all_disc_names), total_size)
+                              len(matched_discs), len(all_disc_names), total_size)
 
-            # 创建统一下载任务
             if self._engine and self._engine.ready:
-                gids = []
-                for u, name in zip(dl_urls, dl_names):
-                    gid = await self._engine.rpc.add_uri(uri=u, dir_=download_dir, out=name)
-                    gids.append(gid)
-
+                file_items = build_file_items(
+                    matched_discs,
+                    provider_id=provider_id.value,
+                    share_id=resolved.share_id,
+                    share_url=share_url,
+                    access_code=access_code or getattr(resolved, "access_code", "") or "",
+                )
+                primary_dir, primary_name = target_disk_path(download_dir, file_items[0])
                 task_id = uuid.uuid4().hex[:12]
-                # 从 catalog 反查封面 URL
-                cover_url = ""
-                for item in self._catalog_items:
-                    if str(item.get("game_id", "")) == game_id:
-                        cover_url = self._catalog_item_cover(item)
-                        break
-
                 task = {
-                    "task_id": task_id, "gids": gids, "gid": gids[0] if gids else "",
+                    "task_id": task_id, "gids": [], "gid": "",
                     "game_id": game_id, "game_title": game_title,
+                    "game_title_en": title_en,
+                    "platform": platform or self._get_platform_for_game(game_id),
+                    "openpath": openpath,
+                    "share_url": share_url,
+                    "provider": provider_id.value,
                     "file_names": dl_names, "file_name": dl_names[0] if dl_names else file_name,
                     "file_sizes": dl_sizes, "file_size": total_size,
                     "status": "downloading", "progress": 0.0, "speed": 0,
                     "completed": 0, "total": total_size, "error": "",
                     "archive_password": disc_pwd,
                     "multi_disc": True, "disc_variant_index": 0,
-                    "file_path": os.path.join(download_dir, dl_names[0]) if dl_names else "",
+                    "download_dir": download_dir,
+                    "file_path": os.path.join(primary_dir, primary_name) if dl_names else "",
+                    "file_items": file_items,
                     "cover_url": cover_url,
                 }
+                try:
+                    await self._get_download_coordinator().start_task(
+                        task,
+                        self._engine.rpc,
+                        self._link_fetcher_for_task(task),
+                        download_dir,
+                    )
+                except Exception as e:
+                    decky.logger.error("download_start: multi-disc start failed (%s): %s", type(e).__name__, _sanitize_for_socket(str(e)))
+                    return _err(format_cloud_error(e, provider_id))
+
                 self._downloads[task_id] = task
-                return _ok(task)
+                self._persist_downloads()
+                return _ok(self._task_response(task))
 
             decky.logger.error("download_start: engine not ready, game_id=%s", game_id)
             return _err("下载引擎未就绪")
 
         # ── 单盘/非多盘：正常下载 ──
+        provider_id = None
         try:
-            from cloud.errors import (
-                DirectLinkError,
-                DirectLinkRateLimited,
-                LoginExpiredError,
-                ShareAccessDeniedError,
-                ShareNotFoundError,
-            )
+            from cloud_download import configured_alist_url, detect_provider_id, format_cloud_error, resolve_cloud_download_plan
+            from download_queue import build_file_items, target_disk_path
+            from install_pipeline import classify_game, needs_extraction, normalize_platform
 
-            cred = await self._session_mgr.ensure_valid(self._tianyi)
-            decky.logger.info("download_start: resolving share")
-            resolved = await self._tianyi.resolve_share(
-                share_url,
-                cred,
-                access_code=access_code,
-            )
-            if not resolved or not resolved.files:
-                decky.logger.error("download_start: resolve_share returned no files")
-                return _err("分享解析失败")
-
-            # ── 文件匹配（install_pipeline 模块化处理）──
-            from install_pipeline import match_files, match_folder, classify_game, is_archive, _collect_split_archive_parts
-
-            plat = self._get_platform_for_game(game_id)
+            alist_url = configured_alist_url(self._session_mgr)
+            provider_id = detect_provider_id(share_url, alist_url=alist_url)
+            plat = normalize_platform(platform or self._get_platform_for_game(game_id))
             game_type = classify_game(game_id, plat, file_name)
-            all_files = resolved.files  # 不过滤目录，PS3 需要
 
-            # PS3：先找文件夹，再按需展开该单个游戏目录
-            dl_files: list = []
-            if game_type == "emulator_rom" and plat in ("ps3",):
-                folder = match_folder(file_name, all_files)
-                if folder:
-                    folder_prefix = str(folder.path or folder.name or "")
-                    dl_files = [
-                        f for f in all_files
-                        if not f.is_directory and folder_prefix and str(f.path or "").startswith(folder_prefix)
-                    ]
-                    if not dl_files and hasattr(self._tianyi, "list_share_files"):
-                        sub_files = await self._tianyi.list_share_files(
-                            resolved.share_id,
-                            cred,
-                            folder_id=folder.file_id,
-                            share_code=resolved.share_code,
-                            access_code=resolved.access_code,
-                        )
-                        dl_files = [f for f in sub_files if not f.is_directory]
-                    dl_files.sort(key=lambda f: str(f.name or "").lower())
-                    if dl_files:
-                        decky.logger.info("download_start: PS3 folder=%s matched, %d files",
-                                          folder.name, len(dl_files))
-                    else:
-                        decky.logger.error("download_start: PS3 folder %s contains no files", folder.name)
-                        return _err(f"PS3: 文件夹 {folder.name} 内没有可下载文件")
-                else:
-                    decky.logger.error("download_start: PS3 folder not found for %s", file_name)
-                    return _err(f"PS3: 未找到匹配文件夹（目标: {file_name}）")
-
-            if not dl_files:
-                # 非 PS3 路径：正常文件匹配
-                non_dirs = [f for f in all_files if not f.is_directory]
-                if not non_dirs:
-                    return _err("分享内没有可下载文件")
-
-                # 用 pipeline 模块匹配
-                matched = match_files(file_name, non_dirs, plat if game_type == "emulator_rom" else "")
-                if matched:
-                    dl_files = matched
-                    decky.logger.info("download_start: matched %d file(s) for '%s'", len(dl_files), file_name)
-                elif len(non_dirs) == 1:
-                    dl_files = non_dirs
-                    decky.logger.info("download_start: single file share")
-                else:
-                    # 多文件但没匹配到 → 检查是否分卷
-                    base_name = _split_archive_base(file_name)
-                    if base_name:
-                        dl_files = _collect_split_archive_parts(base_name, file_name, non_dirs)
-                        if dl_files:
-                            decky.logger.info("download_start: split archive base=%s, %d parts",
-                                              base_name, len(dl_files))
-                    if not dl_files:
-                        decky.logger.error("download_start: file not matched target=%s available=%s", file_name, [f.name[:30] for f in non_dirs[:5]])
-                        return _err(f"未找到匹配文件（目标: {file_name}，可用: {[f.name[:30] for f in non_dirs[:5]]}...）")
-
-            decky.logger.info("download_start: share=%s selected %d files", resolved.share_id, len(dl_files))
-
-            # 批量获取直链
-            all_urls: list[str] = []
-            all_names: list[str] = []
-            all_sizes: list[int] = []
-            total_size = 0
-
-            for f in dl_files:
-                try:
-                    link = await self._tianyi.fetch_direct_link(
-                        file_id=f.file_id,
-                        share_id=resolved.share_id,
-                        credential=cred,
-                    )
-                    u = str(link.url or "").strip()
-                    if u:
-                        all_urls.append(u)
-                        all_names.append(f.name)
-                        all_sizes.append(f.size_bytes)
-                        total_size += f.size_bytes
-                except Exception as e:
-                    decky.logger.warning("fetch_direct_link failed for %s: %s", f.name, e)
-
-            if not all_urls:
-                decky.logger.error("download_start: direct link fetch failed for all %d files", len(dl_files))
-                return _err("获取直链失败")
-
-            decky.logger.info(
-                "download_start: %d files, total_size=%d, names=%s",
-                len(all_urls), total_size, all_names[:3],
+            decky.logger.info("download_start: resolving share (%s)", provider_id.value)
+            plan = await resolve_cloud_download_plan(
+                share_url=share_url,
+                file_name=file_name or game_title,
+                game_id=game_id,
+                game_title=game_title,
+                platform=plat,
+                openpath=openpath,
+                access_code=access_code,
+                session_mgr=self._session_mgr,
+                tianyi_provider=self._tianyi,
+                baidu_provider=self._get_baidu_provider(),
+                providers=self._cloud_provider_map(),
             )
+            dl_files = plan.files
+            all_names = [f.name for f in dl_files]
+            all_sizes = [int(f.size_bytes or 0) for f in dl_files]
+            total_size = sum(all_sizes)
 
-            # Python 引擎（优先，asyncio 适配 Decky 环境）
+            decky.logger.info("download_start: share=%s selected %d files, total_size=%d",
+                              _redact_log_target(plan.share_id), len(dl_files), total_size)
+
+            # Python 引擎（优先，asyncio 适配 Decky 环境 + 滚动派发/直链自动刷新）
             if self._engine and self._engine.ready:
-                download_dir = self._get_dl_dir()
-                os.makedirs(download_dir, exist_ok=True)
-                # 清理旧的 .aria2 控制文件 + 不完整数据文件，
-                # 防止暂停后重试时 aria2 续传导致文件损坏
-                for _n in all_names:
-                    _af = os.path.join(download_dir, _n + ".aria2")
-                    if os.path.exists(_af):
-                        os.remove(_af)
-                        _df = os.path.join(download_dir, _n)
-                        if os.path.exists(_df):
-                            os.remove(_df)
-                            decky.logger.info(
-                                "download_start: removed incomplete file %s", _n
-                            )
-                gids: list[str] = []
-                for u, name in zip(all_urls, all_names):
-                    gid = await self._engine.rpc.add_uri(uri=u, dir_=download_dir, out=name)
-                    gids.append(gid)
-                    decky.logger.info("  add_uri: %s → gid=%s", name, gid)
+                has_rel_dir = any(bool(f.rel_dir) for f in dl_files)
+                has_archives = any(needs_extraction(f.name, plat) for f in dl_files)
+                has_unpacked_exe = any(str(f.name or "").lower().endswith(".exe") for f in dl_files)
+                created_custom_dir = False
+                if game_type == "pc" and (has_rel_dir or has_unpacked_exe or not has_archives):
+                    install_root = self._install_base() if hasattr(self, "_install_base") else self._get_dl_dir()
+                    os.makedirs(install_root, exist_ok=True)
+                    safe_gid_hint = _safe_path_component(game_id, fallback="game")
+                    base_dir_name = _safe_path_component(title_en or game_title or safe_gid_hint, fallback=f"pc-{safe_gid_hint}")
+                    candidate_dir = os.path.join(install_root, base_dir_name)
+                    if os.path.exists(candidate_dir):
+                        download_dir = tempfile.mkdtemp(prefix=base_dir_name + "-", dir=install_root)
+                        created_custom_dir = True
+                    else:
+                        os.makedirs(candidate_dir, exist_ok=True)
+                        download_dir = candidate_dir
+                        created_custom_dir = True
+                else:
+                    download_dir = self._get_dl_dir()
+                    os.makedirs(download_dir, exist_ok=True)
 
-                                # 从 catalog 反查封面 URL
-                cover_url = ""
-                for item in self._catalog_items:
-                    if str(item.get("game_id", "")) == game_id:
-                        cover_url = self._catalog_item_cover(item)
-                        break
+                file_items = build_file_items(
+                    dl_files,
+                    provider_id=plan.provider_id.value,
+                    share_id=plan.share_id,
+                    share_url=plan.share_url,
+                    access_code=plan.access_code,
+                )
+                primary_dir, primary_name = target_disk_path(download_dir, file_items[0])
 
                 task_id = uuid.uuid4().hex[:12]
                 task = {
                     "task_id": task_id,
-                    "gids": gids,           # 多个 gid
-                    "gid": gids[0] if gids else "",
+                    "gids": [],
+                    "gid": "",
                     "game_id": game_id,
                     "game_title": game_title,
+                    "game_title_en": title_en,
+                    "platform": plat,
+                    "openpath": openpath,
+                    "share_url": plan.share_url,
+                    "provider": plan.provider_id.value,
                     "file_names": all_names,
                     "file_name": all_names[0] if all_names else file_name,
                     "file_sizes": all_sizes,
@@ -2023,16 +2482,57 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     "completed": 0,
                     "total": total_size,
                     "error": "",
-                    "archive_password": access_code if access_code else "",
-                    "file_path": os.path.join(download_dir, all_names[0]) if all_names else "",
+                    "archive_password": plan.archive_password or "",
+                    "archive_passwords": _extract_archive_password_candidates(
+                        str(catalog_entry.get("notes") or catalog_entry.get("note") or ""),
+                    ),
+                    "download_dir": download_dir,
+                    "file_path": os.path.join(primary_dir, primary_name) if all_names else "",
+                    "file_items": file_items,
                     "cover_url": cover_url,
                 }
+                try:
+                    await self._get_download_coordinator().start_task(
+                        task,
+                        self._engine.rpc,
+                        self._link_fetcher_for_task(task),
+                        download_dir,
+                    )
+                except Exception:
+                    if created_custom_dir and os.path.isdir(download_dir):
+                        try:
+                            for r_dir, _d, _f in os.walk(download_dir, topdown=False):
+                                if not os.listdir(r_dir):
+                                    os.rmdir(r_dir)
+                        except OSError:
+                            pass
+                    raise
                 self._downloads[task_id] = task
-                decky.logger.info("download_start: using Python engine, %d files, task=%s", len(gids), task_id)
-                return _ok(task)
+                self._persist_downloads()
+                decky.logger.info("download_start: using Python rolling engine (%s), %d/%d active, task=%s",
+                                  plan.provider_id.value, len(task.get("gids", [])), len(file_items), task_id)
+                return _ok(self._task_response(task))
 
-            # Rust 引擎（回退 — 同步 RPC，无 thread::spawn）
+            # Rust 引擎（回退 — 无 rolling coordinator 时直接批量拉直链）
             if _rust_download and _core:
+                fetch_fn = self._link_fetcher_for_task({
+                    "share_url": plan.share_url,
+                    "archive_password": plan.archive_password,
+                })
+                all_urls: list[str] = []
+                for f in dl_files:
+                    link = await fetch_fn({
+                        "file_id": f.file_id,
+                        "share_id": plan.share_id,
+                        "share_url": plan.share_url,
+                        "access_code": plan.access_code,
+                        "provider": plan.provider_id.value,
+                    })
+                    u = str(getattr(link, "url", link) or "").strip()
+                    if u:
+                        all_urls.append(u)
+                if not all_urls:
+                    return _err("获取直链失败")
                 urls_json = ctypes.c_char_p(json.dumps(all_urls).encode())
                 names_json = ctypes.c_char_p(json.dumps(all_names).encode())
                 sizes_json = ctypes.c_char_p(json.dumps(all_sizes).encode())
@@ -2043,19 +2543,15 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 if result.startswith("__err__"):
                     return _err(result[7:])
                 task_id = result
-                # 从 catalog 反查封面 URL
-                cover_url = ""
-                for item in self._catalog_items:
-                    if str(item.get("game_id", "")) == game_id:
-                        cover_url = self._catalog_item_cover(item)
-                        break
-
+                download_dir = self._get_dl_dir()
                 task = {
                     "task_id": task_id,
                     "gids": [],
                     "gid": "",
                     "game_id": game_id,
                     "game_title": game_title,
+                    "game_title_en": title_en,
+                    "platform": plat,
                     "file_names": all_names,
                     "file_name": all_names[0] if all_names else file_name,
                     "file_sizes": all_sizes,
@@ -2066,33 +2562,81 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     "completed": 0,
                     "total": total_size,
                     "error": "",
-                    "archive_password": access_code if access_code else "",
+                    "archive_password": plan.archive_password or "",
+                    "archive_passwords": _extract_archive_password_candidates(
+                        str(catalog_entry.get("notes") or catalog_entry.get("note") or ""),
+                    ),
+                    "download_dir": download_dir,
                     "file_path": os.path.join(download_dir, all_names[0]) if all_names else "",
                     "cover_url": cover_url,
                 }
                 self._downloads[task_id] = task
-                return _ok(task)
+                self._persist_downloads()
+                return _ok(self._task_response(task))
 
             return _err("下载引擎未就绪")
-        except LoginExpiredError:
-            return _err("登录已过期，请重新登录")
-        except ShareAccessDeniedError as e:
-            return _err(str(e))
-        except ShareNotFoundError as e:
-            return _err(str(e))
-        except DirectLinkRateLimited as e:
-            return _err(str(e))
-        except DirectLinkError as e:
-            return _err(str(e))
         except Exception as e:
-            decky.logger.error("download_start failed (%s)", type(e).__name__)
-            return _err(str(e))
+            decky.logger.error("download_start failed (%s): %s", type(e).__name__, _sanitize_for_socket(str(e)))
+            try:
+                from cloud_download import format_cloud_error
+                return _err(format_cloud_error(e, provider_id))
+            except Exception:
+                return _err(str(e))
 
     async def download_poll(self, payload=None, task_id: str = ""):
         task_id = str(payload.get("task_id", task_id) if isinstance(payload, dict) else str(task_id or ""))
         if not task_id or task_id not in self._downloads:
             return _err("任务不存在")
         task = self._downloads[task_id]
+
+        # ── 滚动队列引擎（支持直链自动刷新 + 分批派发）──
+        if task.get("file_items") and self._engine and self._engine.ready:
+            dl_dir = str(task.get("download_dir") or "").strip() or os.path.dirname(task.get("file_path") or "") or self._get_dl_dir()
+            prev_sig = (
+                task.get("status"),
+                task.get("extract_status"),
+                tuple(task.get("gids") or ()),
+                tuple(
+                    (it.get("status"), it.get("gid"), it.get("refresh_attempts"))
+                    for it in (task.get("file_items") or ())
+                ),
+            )
+            try:
+                handled = await self._get_download_coordinator().poll_task(
+                    task,
+                    self._engine.rpc,
+                    self._link_fetcher_for_task(task),
+                    dl_dir,
+                )
+            except Exception as e:
+                task["error"] = str(e)
+                return _ok(self._task_response(task))
+
+            if handled:
+                if task.get("status") == "complete" and not task.get("extract_task_id") and not task.get("extract_status"):
+                    task["extract_status"] = "queued"
+                    self._start_background(self._delayed_extract(task_id, task))
+                elif (
+                    task.get("status") == "complete"
+                    and task.get("extract_status") == "complete"
+                    and task.get("game_id")
+                    and not task.get("import_status")
+                ):
+                    task["import_status"] = "discovering"
+                    self._persist_downloads()
+                    self._start_background(self._auto_import_after_extract(task_id, task))
+                next_sig = (
+                    task.get("status"),
+                    task.get("extract_status"),
+                    tuple(task.get("gids") or ()),
+                    tuple(
+                        (it.get("status"), it.get("gid"), it.get("refresh_attempts"))
+                        for it in (task.get("file_items") or ())
+                    ),
+                )
+                if next_sig != prev_sig:
+                    self._persist_downloads()
+                return _ok(self._task_response(task))
 
         # ── 解压进度（_auto_extract 已用 asyncio 子进程，进度由后台协程直接写入 task）──
 
@@ -2142,15 +2686,17 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     if not task.get("extract_task_id") and not task.get("extract_status"):
                         task["extract_status"] = "queued"
                         self._start_background(self._delayed_extract(task_id, task))
+                    self._persist_downloads()
                 elif any_failed:
                     task["status"] = "failed"
                     task["error"] = "; ".join(e for e in errors if e) or "下载失败"
+                    self._persist_downloads()
                 elif task.get("status") != "paused":
                     task["status"] = "downloading"
-                return _ok(task)
+                return _ok(self._task_response(task))
             except Exception as e:
                 task["error"] = str(e)
-                return _ok(task)
+                return _ok(self._task_response(task))
 
         # Rust 引擎（回退）— 只处理 Rust 下载，不阻挡 Python 引擎
         rust_handled = False
@@ -2200,12 +2746,12 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 except Exception:
                     pass
             if rust_handled:
-                return _ok(task)
+                return _ok(self._task_response(task))
 
         # Python 回退
         gid = task.get("gid", "")
         if not gid or not self._engine or not self._engine.ready:
-            return _ok(task)
+            return _ok(self._task_response(task))
         try:
             status = await self._engine.rpc.tell_status(gid)
             total = int(status.get("totalLength", 0) or 0)
@@ -2231,8 +2777,8 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             elif aria_status in ("active", "waiting"):
                 task["status"] = "downloading"
         except Exception as e:
-            task["error"] = str(e)
-        return _ok(task)
+            task["error"] = _sanitize_for_socket(str(e))
+        return _ok(self._task_response(task))
 
     async def _auto_import_after_extract(self, task_id: str, task: dict):
         """解压完成后自动导入 Steam（后台异步）— 支持 PC / 模拟器本体 / ROM"""
@@ -2243,33 +2789,70 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                               task.get("disc_variant_index", 0))
             return
 
-        extract_output = task.get("extract_output", "")
-        if not extract_output or not os.path.isdir(extract_output):
-            decky.logger.info("_auto_import: no extract output dir")
-            return
+        try:
+            extract_output = task.get("extract_output", "")
+            if not extract_output or not os.path.isdir(extract_output):
+                decky.logger.info("_auto_import: no extract output dir")
+                task["import_status"] = "failed"
+                task["import_error"] = "解压或安装目录不存在，请重试或取消任务"
+                return
 
-        game_id = str(task.get("game_id", ""))
-        game_title = str(task.get("game_title", ""))
-        if not game_id:
-            decky.logger.info("_auto_import: no game_id, skip")
-            return
+            game_id = str(task.get("game_id", ""))
+            game_title = str(task.get("game_title", ""))
+            if not game_id:
+                decky.logger.info("_auto_import: no game_id, skip")
+                if str(task.get("import_status", "") or "").lower() == "discovering":
+                    task["import_status"] = ""
+                return
+            await self._auto_import_after_extract_inner(task_id, task, extract_output, game_id, game_title)
+        finally:
+            self._persist_downloads()
+
+    async def _auto_import_after_extract_inner(self, task_id: str, task: dict, extract_output: str, game_id: str, game_title: str):
 
         if game_id.endswith("_emulator"):
             platform = game_id.removesuffix("_emulator")
             task["import_status"] = "importing"
+            staged_dir = ""
+            details = {}
             try:
+                import shutil
                 manager = self._emulator_manager()
                 manager.info(platform)
                 source = extract_output
-                # A direct AppImage lives in a shared download folder: stage only this task's files.
-                download_dir = os.path.dirname(task.get("file_path") or "") or self._get_dl_dir()
-                if os.path.realpath(source) == os.path.realpath(download_dir):
-                    import shutil
-                    source = tempfile.mkdtemp(prefix="emulator-", dir=self._get_dl_dir())
-                    for name in task.get("file_names", []):
-                        if os.path.basename(name) != name:
-                            raise ValueError("安装文件名包含目录")
-                        await asyncio.to_thread(shutil.copy2, os.path.join(download_dir, name), os.path.join(source, name))
+                dl_root = self._get_dl_dir()
+                task_dl_dir = str(task.get("download_dir") or "").strip() or os.path.dirname(task.get("file_path") or "") or dl_root
+                source_real = os.path.realpath(source)
+                shared_roots = {
+                    os.path.realpath(p)
+                    for p in (dl_root, task_dl_dir, os.path.dirname(task.get("file_path") or ""))
+                    if p
+                }
+                # 直接下载（含嵌套目录）的 AppImage 不能将整个下载根目录交给 manager.deploy 移动。
+                if task.get("has_extracted_archives") is False or source_real in shared_roots:
+                    staged_dir = tempfile.mkdtemp(prefix="emulator-", dir=dl_root)
+                    source = staged_dir
+                    file_items = task.get("file_items") or []
+                    if file_items:
+                        from download_queue import target_disk_path
+                        for it in file_items:
+                            src_dir, src_name = target_disk_path(task_dl_dir, it)
+                            dst_dir, dst_name = target_disk_path(staged_dir, it)
+                            os.makedirs(dst_dir, exist_ok=True)
+                            await asyncio.to_thread(
+                                shutil.copy2,
+                                os.path.join(src_dir, src_name),
+                                os.path.join(dst_dir, dst_name),
+                            )
+                    else:
+                        for name in task.get("file_names", []):
+                            if os.path.basename(name) != name:
+                                raise ValueError("安装文件名包含目录")
+                            await asyncio.to_thread(
+                                shutil.copy2,
+                                os.path.join(task_dl_dir, name),
+                                os.path.join(staged_dir, name),
+                            )
                 details = await asyncio.to_thread(manager.deploy, platform, source)
                 task["extract_output"] = details["install_dir"]
                 task["steam_exe"] = details["executable"]
@@ -2282,17 +2865,26 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 task["import_status"] = "failed"
                 task["import_error"] = str(e)
                 return
+            finally:
+                if staged_dir and os.path.isdir(staged_dir):
+                    install_real = os.path.realpath(str(details.get("install_dir", "") or ""))
+                    if install_real != os.path.realpath(staged_dir):
+                        import shutil
+                        shutil.rmtree(staged_dir, ignore_errors=True)
 
-        # 查目录获取 openpath + platform
-        openpath = ""
-        platform = str(task.get("platform", ""))
-        for item in self._catalog_items:
-            if str(item.get("game_id", "")) == game_id:
-                openpath = str(item.get("openpath", "") or "")
-                platform = str(item.get("platform", "") or "").lower()
-                if not game_title:
-                    game_title = str(item.get("title_zh", "") or item.get("title", ""))
-                break
+        # 优先保留任务自带的变体参数（openpath / platform / game_title），仅缺失时回退目录查找
+        openpath = str(task.get("openpath", "") or "").strip()
+        platform = str(task.get("platform", "") or "").strip().lower()
+        if not openpath or not platform or not game_title:
+            for item in self._catalog_items:
+                if str(item.get("game_id", "")) == game_id:
+                    if not openpath:
+                        openpath = str(item.get("openpath", "") or "").strip()
+                    if not platform:
+                        platform = str(item.get("platform", "") or "").strip().lower()
+                    if not game_title:
+                        game_title = str(item.get("title_zh", "") or item.get("title", ""))
+                    break
         decky.logger.info("_auto_import: game_id=%s platform=%s catalog_items=%d",
                           game_id, platform or "(not found)", len(self._catalog_items))
 
@@ -2399,20 +2991,24 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             task["import_status"] = "discovering"
             loop = asyncio.get_event_loop()
 
-            # Step 1: 发现 exe
-            decky.logger.info("_auto_import: discovering exe in %s, openpath=%s", extract_output, openpath)
+            # Step 1: 发现 exe（忽略 .docx/.txt 等非可执行提示，防止误绑定文档为启动文件）
+            is_emulator_tool = str(game_id).endswith("_emulator")
+            exe_openpath = openpath
+            if exe_openpath and not is_emulator_tool:
+                lower_op = exe_openpath.lower()
+                if not lower_op.endswith((".exe", ".bat", ".cmd", ".com", ".sh")):
+                    exe_openpath = ""
+            decky.logger.info("_auto_import: discovering exe in %s, openpath=%s", extract_output, exe_openpath or "(heuristic)")
             disc_c = await loop.run_in_executor(
                 None,
                 lambda: _core.nfc_steam_discover_exe(
                     ctypes.c_char_p(extract_output.encode()),
-                    ctypes.c_char_p(openpath.encode()),
+                    ctypes.c_char_p(exe_openpath.encode()),
                 )
             )
             disc_str = ctypes.cast(disc_c, ctypes.c_char_p).value.decode() if disc_c else "{}"
             _core.nfc_free(disc_c)
             disc = json.loads(disc_str) if isinstance(disc_str, str) else {}
-
-            is_emulator_tool = str(game_id).endswith("_emulator")
 
             if not disc.get("found"):
                 # 模拟器本体回退：搜索可执行文件
@@ -2688,24 +3284,42 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             task["extract_error"] = "下载任务缺少文件列表"
             return
 
-        from install_pipeline import needs_extraction, is_rom, _split_archive_base as _pipeline_split_base
+        from install_pipeline import classify_game, needs_extraction, is_rom, _split_archive_base as _pipeline_split_base
 
         game_id = str(task.get("game_id", ""))
-        platform = self._get_platform_for_game(game_id)
+        platform = str(task.get("platform", "") or "").strip().lower() or self._get_platform_for_game(game_id)
 
-        download_dir = os.path.dirname(task.get("file_path") or "") or self._get_dl_dir()
-        missing = [name for name in file_names if not os.path.isfile(os.path.join(download_dir, name))]
+        download_dir = str(task.get("download_dir") or "").strip() or os.path.dirname(task.get("file_path") or "") or self._get_dl_dir()
+        file_items = task.get("file_items") or []
+        disk_paths: list[str] = []
+        if file_items:
+            from download_queue import target_disk_path
+            for it in file_items:
+                d_dir, b_name = target_disk_path(download_dir, it)
+                disk_paths.append(os.path.join(d_dir, b_name))
+        else:
+            disk_paths = [os.path.join(download_dir, name) for name in file_names]
+
+        is_unpacked_pc = (
+            classify_game(game_id, platform, str(task.get("file_name", ""))) == "pc"
+            and any(os.path.basename(p).lower().endswith(".exe") for p in disk_paths)
+        )
+
+        missing = [os.path.relpath(p, download_dir) for p in disk_paths if not os.path.isfile(p)]
         if missing:
             task["extract_status"] = "failed"
             task["extract_error"] = "下载文件不存在：" + ", ".join(missing)
+            self._persist_downloads()
             return
 
-        # 收集所有需要解压的归档文件（多盘游戏可能有多个）
+        # 收集所有需要解压的归档文件（多盘/分卷可能有多个），并记录全部待清理归档路径
         archive_files = []
-        for fname in file_names:
-            fpath = os.path.join(download_dir, fname)
-            if os.path.isfile(fpath) and needs_extraction(fname, platform):
-                archive_files.append(fpath)
+        if not is_unpacked_pc:
+            for fpath in disk_paths:
+                fname = os.path.basename(fpath)
+                if os.path.isfile(fpath) and needs_extraction(fname, platform):
+                    archive_files.append(fpath)
+        all_archive_paths = list(archive_files)
 
         # 分卷去重：只保留主归档（.zip/.7z/.rar）或首卷（.part1.rar / .001），跳过从属分卷
         # 7zz 解压主归档/首卷时会自动发现同目录下的其余分卷文件
@@ -2743,17 +3357,23 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                                       _skip_name, os.path.basename(_parts[0][2]))
             archive_files = main_archives
 
-        # 非归档文件（ROM）→ 跳过解压，标记完成
+        # 非归档文件（ROM / 未打包 PC / 直接 AppImage）→ 跳过解压，标记完成并禁止后续当压缩包删除
         if not archive_files:
             decky.logger.info("_auto_extract: no archive, skipping extraction (platform=%s files=%s)",
                               platform, file_names)
             task["extract_status"] = "complete"
             task["extract_progress"] = 100
-            first_file = os.path.join(download_dir, file_names[0]) if file_names else ""
+            task["has_extracted_archives"] = False
+            task["extracted_archive_paths"] = []
+            first_file = disk_paths[0] if disk_paths else (os.path.join(download_dir, file_names[0]) if file_names else "")
             task["extract_output"] = download_dir
             if first_file and os.path.isfile(first_file):
                 task["rom_path"] = first_file
-            if task.get("game_id") and not task.get("import_status"):
+            _should_import = bool(task.get("game_id") and not task.get("import_status"))
+            if _should_import:
+                task["import_status"] = "discovering"
+            self._persist_downloads()
+            if _should_import:
                 self._start_background(self._auto_import_after_extract(task_id, task))
             return
 
@@ -2775,16 +3395,23 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         else:
             os.makedirs(out_dir)
 
+        task["has_extracted_archives"] = True
+        task["extracted_archive_paths"] = all_archive_paths
         task["extract_status"] = "running"
         task["extract_progress"] = 0
         task["extract_output"] = out_dir
         task["extract_task_id"] = task_id
 
-        passwords_to_try = []
-        catalog_pwd = task.get("archive_password", "")
-        if catalog_pwd:
-            passwords_to_try.append(catalog_pwd)
-        passwords_to_try.append("oldmanemu.net")
+        catalog_entry = self._lookup_catalog_entry(game_id)
+        notes_text = str(catalog_entry.get("notes") or catalog_entry.get("note") or "").strip()
+        raw_passwords = [
+            *(task.get("archive_passwords") or []),
+            *_extract_archive_password_candidates(notes_text, str(task.get("game_notes", "") or "")),
+            str(task.get("archive_password", "") or "").strip(),
+            "oldmanemu.net",
+            "",
+        ]
+        passwords_to_try = list(dict.fromkeys(raw_passwords))
 
         all_extracted = True
         last_error = ""
@@ -2793,12 +3420,13 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         for af in archive_files:
             decky.logger.info("_auto_extract: extracting %s -> %s", af, out_dir)
             extracted = False
+            saw_wrong_pwd = False
             for pwd in passwords_to_try:
                 try:
                     cmd_args = [seven_zip, "x", f"-p{pwd}", af, f"-o{out_dir}",
                                 "-bsp1", "-y", "-aoa", "-sccUTF-8"]
                     proc = await asyncio.create_subprocess_exec(
-                        *cmd_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                        *cmd_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
 
                     async def _read_progress(p):
                         import re
@@ -2815,13 +3443,25 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                             if len(buf) > 65536: buf = buf[-32768:]
                         return lp
 
+                    async def _read_stderr(p):
+                        stderr = getattr(p, "stderr", None)
+                        if not stderr:
+                            return ""
+                        try:
+                            raw = await asyncio.wait_for(stderr.read(8192), timeout=3.0)
+                            return raw.decode("utf-8", errors="replace")
+                        except Exception:
+                            return ""
+
                     pt = asyncio.create_task(_read_progress(proc))
+                    st = asyncio.create_task(_read_stderr(proc))
                     try:
                         await proc.wait()
                         try:
                             await asyncio.wait_for(pt, timeout=5)
                         except asyncio.TimeoutError:
                             pass
+                        err_out = await st
                     except asyncio.CancelledError:
                         if proc.returncode is None:
                             try:
@@ -2832,13 +3472,19 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     finally:
                         if not pt.done():
                             pt.cancel()
+                        if not st.done():
+                            st.cancel()
 
                     if proc.returncode == 0:
                         extracted = True
                         decky.logger.info("_auto_extract: done %s", af)
                         break
                     else:
-                        last_error = f"7zz exit code {proc.returncode} for {af}"
+                        if "wrong password" in err_out.lower():
+                            saw_wrong_pwd = True
+                            last_error = f"压缩包解压密码错误或缺失，请核对游戏备注或清理后重试（{os.path.basename(af)}）"
+                        elif not saw_wrong_pwd:
+                            last_error = f"7zz exit code {proc.returncode} for {af}"
                         decky.logger.warning("_auto_extract: password retry (rc=%d) for %s", proc.returncode, af)
                 except FileNotFoundError:
                     last_error = "7zz not found"; break
@@ -2851,6 +3497,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         if not all_extracted:
             task["extract_status"] = "failed"
             task["extract_error"] = f"解压失败: {last_error}"
+            self._persist_downloads()
             return
 
         task["extract_progress"] = 100.0
@@ -2859,7 +3506,11 @@ class Plugin(LibraryFeatures, CatalogFeatures):
 
         # 触发 Steam 导入（PC 游戏和模拟器都走同一链路）
         _gid = task.get("game_id", "")
-        if _gid and not task.get("import_status"):
+        _should_import = bool(_gid and not task.get("import_status"))
+        if _should_import:
+            task["import_status"] = "discovering"
+        self._persist_downloads()
+        if _should_import:
             self._start_background(self._auto_import_after_extract(task_id, task))
 
     # ── SGDB 封面匹配 (6-layer fallback) ──
@@ -3339,44 +3990,126 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         return {}
 
     async def download_list(self, payload=None):
-        return _ok({"tasks": list(self._downloads.values())})
+        return _ok({"tasks": [self._task_response(t) for t in self._downloads.values()]})
 
     async def _control_download(self, task_id: str, action: str):
         task = self._downloads.get(task_id)
         if not task:
             return _err("任务不存在")
+        coord = self._get_download_coordinator()
         if task.get("extract_status") in ("queued", "running") or task.get("import_status") in ("discovering", "need_shortcut", "importing", "applying"):
             return _err("正在安装游戏，请等待安装结束")
-        gids = list(dict.fromkeys(task.get("gids") or ([task["gid"]] if task.get("gid") else [])))
-        errors = []
-        if gids:
-            if not self._engine or not self._engine.ready:
-                return _err("下载引擎未就绪")
-            for gid in gids:
+        if action == "resume" and str(task.get("status", "")).lower() == "complete":
+            ext_st = str(task.get("extract_status", "") or "").lower()
+            imp_st = str(task.get("import_status", "") or "").lower()
+            if ext_st == "failed":
+                async with coord.lock_for(task_id):
+                    task = self._downloads.get(task_id)
+                    if not task:
+                        return _err("任务不存在")
+                    task["extract_status"] = "queued"
+                    task["extract_progress"] = 0
+                    task["extract_error"] = ""
+                    task["import_status"] = ""
+                    task["import_error"] = ""
+                    self._persist_downloads()
+                    self._start_background(self._auto_extract(task_id, task))
+                return _ok(self._task_response(task))
+            if ext_st == "complete" and imp_st == "failed":
+                async with coord.lock_for(task_id):
+                    task = self._downloads.get(task_id)
+                    if not task:
+                        return _err("任务不存在")
+                    task["import_status"] = "discovering"
+                    task["import_error"] = ""
+                    self._persist_downloads()
+                    self._start_background(self._auto_import_after_extract(task_id, task))
+                return _ok(self._task_response(task))
+        if action == "resume" and task.get("file_items") and self._engine and self._engine.ready:
+            dl_dir = str(task.get("download_dir") or "").strip() or os.path.dirname(task.get("file_path") or "") or self._get_dl_dir()
+            provider_id = None
+            try:
+                from cloud.models import CloudProviderId
+                p_str = str(task.get("provider", "") or "").strip().lower()
                 try:
-                    status = (await self._engine.rpc.tell_status(gid)).get("status")
-                    if status in ("complete", "error", "removed"):
-                        continue
-                    if action == "pause" and status in ("active", "waiting"):
-                        await self._engine.rpc.pause(gid)
-                    elif action == "resume" and status == "paused":
-                        await self._engine.rpc.resume(gid)
-                    elif action == "cancel":
-                        await self._engine.rpc.remove(gid)
-                except Exception as e:
-                    errors.append(str(e))
-        elif action == "cancel" and _rust_download and _core:
-            _core.nfc_download_cancel(task_id.encode())
-        elif action != "cancel":
-            return _err("该任务不支持暂停或继续")
-        if errors:
-            return _err("部分文件操作失败：" + "; ".join(errors))
-        if action == "cancel":
-            self._downloads.pop(task_id, None)
-            return _ok({"cancelled": True})
-        task["status"] = "paused" if action == "pause" else "downloading"
-        task["speed"] = 0
-        return _ok(task)
+                    provider_id = CloudProviderId(p_str) if p_str else None
+                except ValueError:
+                    provider_id = None
+                await coord.resume_task(
+                    task,
+                    self._engine.rpc,
+                    self._link_fetcher_for_task(task),
+                    dl_dir,
+                )
+            except Exception as e:
+                from cloud_download import format_cloud_error
+                msg = format_cloud_error(e, provider_id)
+                task["error"] = msg
+                self._persist_downloads()
+                return _err(msg)
+            if task_id not in self._downloads or str(task.get("status", "")).lower() in ("cancelled", "canceled"):
+                return _err("任务不存在")
+            self._persist_downloads()
+            return _ok(self._task_response(task))
+
+        cancelled_done = False
+        try:
+            async with coord.lock_for(task_id):
+                task = self._downloads.get(task_id)
+                if not task:
+                    return _err("任务不存在")
+                if task.get("extract_status") in ("queued", "running") or task.get("import_status") in ("discovering", "need_shortcut", "importing", "applying"):
+                    return _err("正在安装游戏，请等待安装结束")
+                if action == "resume" and task.get("file_items") and self._engine and self._engine.ready:
+                    return _err("下载引擎正忙，请稍后重试")
+
+                from download_queue import _is_not_found_error
+                gids = list(dict.fromkeys(task.get("gids") or ([task["gid"]] if task.get("gid") else [])))
+                errors = []
+                if gids:
+                    if not self._engine or not self._engine.ready:
+                        if action != "cancel":
+                            return _err("下载引擎未就绪")
+                    else:
+                        for gid in gids:
+                            try:
+                                status = str((await self._engine.rpc.tell_status(gid)).get("status", "") or "").lower()
+                                if status in ("complete", "error", "removed"):
+                                    continue
+                                if action == "pause" and status in ("active", "waiting"):
+                                    await self._engine.rpc.pause(gid)
+                                elif action == "resume" and status == "paused":
+                                    await self._engine.rpc.resume(gid)
+                                elif action == "cancel":
+                                    await self._engine.rpc.remove(gid)
+                            except Exception as e:
+                                if action == "cancel" and _is_not_found_error(e):
+                                    continue
+                                errors.append(str(e))
+                elif action == "cancel" and _rust_download and _core:
+                    _core.nfc_download_cancel(task_id.encode())
+                elif action != "cancel":
+                    return _err("该任务不支持暂停或继续")
+                if errors:
+                    return _err("部分文件操作失败：" + "; ".join(errors))
+                if action == "cancel":
+                    task["status"] = "cancelled"
+                    self._downloads.pop(task_id, None)
+                    self._persist_downloads()
+                    cancelled_done = True
+                    return _ok({"cancelled": True})
+                task["status"] = "paused" if action == "pause" else "downloading"
+                task["error"] = ""
+                task["speed"] = 0
+                if action == "pause" and isinstance(task.get("file_items"), list):
+                    for it in task["file_items"]:
+                        if isinstance(it, dict) and str(it.get("status", "")).lower() == "active":
+                            it["status"] = "paused"
+                self._persist_downloads()
+                return _ok(self._task_response(task))
+        finally:
+            if cancelled_done:
+                coord.cleanup_task(task_id)
 
     async def download_cancel(self, payload=None, task_id: str = ""):
         task_id = str(payload.get("task_id", task_id) if isinstance(payload, dict) else task_id or "")
@@ -3913,7 +4646,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 return _err("该平台已安装，请先在模拟器中心移除或解除关联")
             for task in self._downloads.values():
                 if task.get("game_id") == plat["game_id"] and task.get("status") not in ("failed", "cancelled") and task.get("extract_status") != "failed" and task.get("import_status") not in ("complete", "failed"):
-                    return _ok(task)
+                    return _ok(self._task_response(task))
             src = await asyncio.to_thread(get_emulator_source, platform)
             if not src or not src.get("share_url"):
                 return _err(f"{plat['display']} 暂无可用下载源（请稍后重试或检查网络）")
@@ -4299,25 +5032,75 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             decky.logger.error("set_settings: %s", e)
             return _err(str(e))
 
-    async def delete_archive(self, payload=None, file_path: str = ""):
-        """安装完成后删除压缩包（依赖 auto_delete_after_install 设置）。"""
+    async def delete_archive(self, payload=None, file_path: str = "", task_id: str = ""):
+        """安装完成后删除压缩包（依赖 auto_delete_after_install 设置），保护直装 ROM 与未解压文件。"""
         try:
             if isinstance(payload, dict):
                 file_path = payload.get("file_path", file_path)
+                task_id = payload.get("task_id", task_id)
             elif isinstance(payload, str):
                 file_path = payload
+            task_id = str(task_id or "").strip()
             fp = os.path.realpath(str(file_path or "").strip()) if file_path else ""
             root = os.path.realpath(self._get_dl_dir())
-            if fp and (os.path.commonpath([root, fp]) != root or fp == root):
-                return _err("只能删除下载目录内的压缩包")
-            from install_pipeline import needs_extraction
-            if fp and not needs_extraction(fp, "pc"):
-                return _err("该文件不是安装压缩包")
-            if fp and os.path.isfile(fp):
-                os.remove(fp)
-                decky.logger.info("delete_archive: removed %s", fp)
-                return _ok({"deleted": fp})
-            return _ok({"deleted": ""})
+
+            task = self._downloads.get(task_id) if task_id else None
+            if task is None and fp:
+                for candidate in self._downloads.values():
+                    c_file = str(candidate.get("file_path", "") or "").strip()
+                    c_rom = str(candidate.get("rom_path", "") or "").strip()
+                    if (c_file and os.path.realpath(c_file) == fp) or (c_rom and os.path.realpath(c_rom) == fp):
+                        task = candidate
+                        break
+
+            # 保护未经过解压的直装文件（如 direct .iso ROM / AppImage / 未打包 PC 游戏）
+            protected_paths: set[str] = set()
+            for candidate in self._downloads.values():
+                rom_p = str(candidate.get("rom_path", "") or "").strip()
+                if rom_p:
+                    protected_paths.add(os.path.realpath(rom_p))
+                if candidate.get("has_extracted_archives") is False:
+                    f_p = str(candidate.get("file_path", "") or "").strip()
+                    if f_p:
+                        protected_paths.add(os.path.realpath(f_p))
+
+            if task is not None and task.get("has_extracted_archives") is False:
+                return _ok({"deleted": "", "skipped": "no_extracted_archives"})
+
+            if fp and fp in protected_paths:
+                return _ok({"deleted": "", "skipped": "protected_game_file"})
+
+            from install_pipeline import needs_extraction, _split_archive_base as _pipeline_split_base
+
+            def _is_archive_file(path_str: str) -> bool:
+                return needs_extraction(path_str, "pc") or bool(_pipeline_split_base(os.path.basename(path_str)))
+
+            if task is not None and isinstance(task.get("extracted_archive_paths"), list) and task.get("extracted_archive_paths"):
+                raw_targets = [str(p) for p in task.get("extracted_archive_paths") or () if p]
+            elif fp:
+                raw_targets = [fp]
+            else:
+                return _ok({"deleted": ""})
+
+            deleted_paths: list[str] = []
+            for raw_p in raw_targets:
+                resolved = os.path.realpath(raw_p)
+                if os.path.commonpath([root, resolved]) != root or resolved == root:
+                    if raw_p == fp:
+                        return _err("只能删除下载目录内的压缩包")
+                    continue
+                if resolved in protected_paths:
+                    continue
+                if not _is_archive_file(resolved):
+                    if len(raw_targets) == 1 and raw_p == fp:
+                        return _err("该文件不是安装压缩包")
+                    continue
+                if os.path.isfile(resolved):
+                    os.remove(resolved)
+                    deleted_paths.append(resolved)
+                    decky.logger.info("delete_archive: removed %s", resolved)
+
+            return _ok({"deleted": deleted_paths[0] if deleted_paths else "", "deleted_paths": deleted_paths})
         except Exception as e:
             decky.logger.error("delete_archive: %s", e)
             return _err(str(e))

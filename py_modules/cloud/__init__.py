@@ -20,6 +20,20 @@ from .errors import (
 )
 from .session import SessionStore, SessionManager
 from .tianyi import TianyiCloudProvider
+from .baidu import BaiduOpenApiProvider
+from .quark import QuarkProvider
+from .pan123 import Pan123Provider
+from .ctfile import CtfileProvider
+from .direct import DirectHttpProvider
+
+PROVIDER_CLASSES = {
+    CloudProviderId.TIANYI: TianyiCloudProvider,
+    CloudProviderId.BAIDU: BaiduOpenApiProvider,
+    CloudProviderId.QUARK: QuarkProvider,
+    CloudProviderId.PAN123: Pan123Provider,
+    CloudProviderId.CTFILE: CtfileProvider,
+    CloudProviderId.DIRECT: DirectHttpProvider,
+}
 
 
 def get_provider(provider_id: CloudProviderId):
@@ -28,13 +42,15 @@ def get_provider(provider_id: CloudProviderId):
     Raises:
         ValueError: 不支持的云盘类型
     """
-    if provider_id == CloudProviderId.TIANYI:
-        return TianyiCloudProvider()
-    raise ValueError(f"Unsupported cloud provider: {provider_id}")
+    cls = PROVIDER_CLASSES.get(provider_id)
+    if cls is None:
+        raise ValueError(f"Unsupported cloud provider: {provider_id}")
+    return cls()
 
 
 __all__ = [
     # 工厂
+    "PROVIDER_CLASSES",
     "get_provider",
     # 模型
     "CloudProviderId",
@@ -57,4 +73,9 @@ __all__ = [
     "SessionManager",
     # 提供者
     "TianyiCloudProvider",
+    "BaiduOpenApiProvider",
+    "QuarkProvider",
+    "Pan123Provider",
+    "CtfileProvider",
+    "DirectHttpProvider",
 ]

@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import aiohttp
 
@@ -18,41 +18,60 @@ from .api import create_session, json_post, json_get, retry_with_backoff, now_ms
 
 # ── URL 解析 ──────────────────────────────
 
-_SHARE_URL_PATTERNS = [
-    # https://cloud.189.cn/t/abc123 (提取码在 query)
-    re.compile(r"cloud\.189\.cn/t/(?P<code>[A-Za-z0-9_-]{4,})", re.I),
-    # https://cloud.189.cn/web/share?code=abc123
-    re.compile(r"[?&]code=(?P<code>[A-Za-z0-9_-]{4,})", re.I),
-]
-
-_PWD_PARAM_RE = re.compile(r"[?&](?:pwd|password|accessCode)=([^&]+)", re.I)
+_ALLOWED_TIANYI_HOSTS = {"cloud.189.cn", "h5.cloud.189.cn", "share.cloud.189.cn", "m.cloud.189.cn"}
+_NOTE_ACCESS_CODE_RE = re.compile(r"(?:提取码|访问码|密码|pwd)\s*[:：=]?\s*([a-zA-Z0-9]{4})", re.I)
 
 
 def parse_share_url(url: str) -> tuple[str, str]:
-    """从分享 URL 提取 (share_code, access_code)。
-
-    支持格式:
-      - https://cloud.189.cn/t/xxx?pwd=yyy
-      - https://cloud.189.cn/web/share?code=xxx
-      - https://cloud.189.cn/t/xxx (提取码 unknown，需用户输入)
-    """
-    url = str(url or "").strip()
-    if not url:
+    """解析天翼普通链接及 H5 路由中的分享码、提取码。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return "", ""
+    parts = re.split(r"[\s\u3000]|(?=[（【])", raw, maxsplit=1)
+    head = parts[0].rstrip(".,;:!?\"'）)】>")
+    tail = parts[1] if len(parts) > 1 else ""
+    if not head:
+        return "", ""
+    try:
+        candidate = head if "://" in head or head.startswith("//") else "//" + head
+        parsed = urlsplit(candidate)
+        if parsed.scheme and parsed.scheme.lower() not in {"http", "https"}:
+            return "", ""
+        host = (parsed.hostname or "").lower()
+        if host not in _ALLOWED_TIANYI_HOSTS:
+            return "", ""
+    except ValueError:
         return "", ""
 
-    share_code = ""
-    for pattern in _SHARE_URL_PATTERNS:
-        m = pattern.search(url)
-        if m:
-            share_code = str(m.group("code") or "").strip()
-            break
+    route, _, frag_query = parsed.fragment.partition("?")
+    frag_params = {k.lower(): v.strip() for k, v in parse_qsl(frag_query) if v.strip()}
+    query_params = {k.lower(): v.strip() for k, v in parse_qsl(parsed.query) if v.strip()}
 
-    access_code = ""
-    m = _PWD_PARAM_RE.search(url)
-    if m:
-        access_code = m.group(1)
+    access_code = (
+        query_params.get("pwd")
+        or query_params.get("password")
+        or query_params.get("accesscode")
+        or frag_params.get("pwd")
+        or frag_params.get("password")
+        or frag_params.get("accesscode")
+        or ""
+    )
+    if not access_code and tail:
+        m_note = _NOTE_ACCESS_CODE_RE.search(tail)
+        if m_note:
+            access_code = m_note.group(1)
 
-    return share_code, access_code
+    path_match = re.fullmatch(r"/t/([a-zA-Z0-9_-]{4,})/?", parsed.path, re.I)
+    if path_match:
+        return path_match.group(1), access_code
+    query_code = query_params.get("code", "")
+    if re.fullmatch(r"[a-zA-Z0-9_-]{4,}", query_code):
+        return query_code, access_code
+    route_match = re.fullmatch(r"/?t/([a-zA-Z0-9_-]{4,})/?", route, re.I)
+    if route_match:
+        return route_match.group(1), access_code
+    frag_code = frag_params.get("code", "")
+    return (frag_code if re.fullmatch(r"[a-zA-Z0-9_-]{4,}", frag_code) else ""), access_code
 
 
 # ── 分享解析 ──────────────────────────────

@@ -24,8 +24,9 @@ import {
   downloadPoll,
   cloudSaveUpload, cloudSaveDownload, cloudSaveHistory,
   baiduGetAuthUrl, baiduExchangeCode, baiduCheckLogin, baiduClearLogin,
+  cloudProviderStatus, cloudSaveCredential, cloudClearCredential,
 } from "./api";
-import type { EmulatorInfo, DownloadTask, LoginState, CloudSaveRecord } from "./api";
+import type { EmulatorInfo, DownloadTask, LoginState, CloudSaveRecord, CloudProviderCredentialStatus } from "./api";
 import { upsertDownload } from "./downloadStore";
 import { getDownloadPoller } from "./downloadPoller";
 import type { SettingsData, StorageMount } from "./api";
@@ -239,6 +240,27 @@ function AccountSettings({ login, loginLoading, clearingLogin, onClearLogin, sav
   const [baiduLogin, setBaiduLogin] = useState<LoginState | null>(null);
   const [baiduLoading, setBaiduLoading] = useState(false);
   const [baiduClearing, setBaiduClearing] = useState(false);
+  const [providerStatuses, setProviderStatuses] = useState<Record<string, CloudProviderCredentialStatus>>({});
+  const [providersLoading, setProvidersLoading] = useState(false);
+  const [quarkCookieInput, setQuarkCookieInput] = useState("");
+  const [quarkBusy, setQuarkBusy] = useState(false);
+  const [alistUrlInput, setAlistUrlInput] = useState("");
+  const [alistTokenInput, setAlistTokenInput] = useState("");
+  const [directBusy, setDirectBusy] = useState(false);
+
+  const loadProviderStatuses = useCallback(async () => {
+    setProvidersLoading(true);
+    try {
+      const r = await cloudProviderStatus();
+      const map = r?.data?.providers;
+      if (map && typeof map === "object") {
+        setProviderStatuses(map);
+        if (map.direct?.alist_url) setAlistUrlInput(prev => prev || String(map.direct?.alist_url || ""));
+      }
+    } catch {} finally {
+      setProvidersLoading(false);
+    }
+  }, []);
 
   const checkBaidu = useCallback(async () => {
     setBaiduLoading(true);
@@ -250,7 +272,85 @@ function AccountSettings({ login, loginLoading, clearingLogin, onClearLogin, sav
     }
   }, []);
 
-  useEffect(() => { checkBaidu(); }, [checkBaidu]);
+  useEffect(() => {
+    checkBaidu();
+    loadProviderStatuses();
+  }, [checkBaidu, loadProviderStatuses]);
+
+  const onSaveQuark = async () => {
+    const cookie = quarkCookieInput.trim();
+    if (!cookie) {
+      toaster.toast({ title: t("settings.quark"), body: t("settings.quarkMissingCookie"), duration: 2500 });
+      return;
+    }
+    setQuarkBusy(true);
+    try {
+      const r = await cloudSaveCredential({ provider: "quark", cookie });
+      if (r?.status !== "success" || !r.data) throw new Error(r?.message || t("settings.unknownError"));
+      setProviderStatuses(prev => ({ ...prev, quark: r.data! }));
+      setQuarkCookieInput("");
+      toaster.toast({ title: t("settings.quark"), body: t("settings.quarkSaved"), duration: 3000 });
+    } catch (e: any) {
+      toaster.toast({ title: t("settings.quark"), body: t("settings.providerOpFail", { message: e?.message || t("settings.unknownError") }), duration: 3500 });
+    } finally {
+      setQuarkBusy(false);
+    }
+  };
+
+  const onClearQuark = async () => {
+    setQuarkBusy(true);
+    try {
+      const r = await cloudClearCredential({ provider: "quark" });
+      if (r?.status !== "success" || !r.data) throw new Error(r?.message || t("settings.unknownError"));
+      setProviderStatuses(prev => ({ ...prev, quark: r.data! }));
+      setQuarkCookieInput("");
+      toaster.toast({ title: t("settings.quark"), body: t("settings.quarkCleared"), duration: 2500 });
+    } catch (e: any) {
+      toaster.toast({ title: t("settings.quark"), body: t("settings.providerOpFail", { message: e?.message || t("settings.unknownError") }), duration: 3000 });
+    } finally {
+      setQuarkBusy(false);
+    }
+  };
+
+  const onSaveDirect = async () => {
+    const alistUrl = alistUrlInput.trim();
+    if (!alistUrl) {
+      toaster.toast({ title: t("settings.directAlist"), body: t("settings.directMissingUrl"), duration: 2500 });
+      return;
+    }
+    setDirectBusy(true);
+    try {
+      const r = await cloudSaveCredential({
+        provider: "direct",
+        alist_url: alistUrl,
+        access_token: alistTokenInput.trim() || undefined,
+      });
+      if (r?.status !== "success" || !r.data) throw new Error(r?.message || t("settings.unknownError"));
+      setProviderStatuses(prev => ({ ...prev, direct: r.data! }));
+      setAlistTokenInput("");
+      toaster.toast({ title: t("settings.directAlist"), body: t("settings.directSaved"), duration: 3000 });
+    } catch (e: any) {
+      toaster.toast({ title: t("settings.directAlist"), body: t("settings.providerOpFail", { message: e?.message || t("settings.unknownError") }), duration: 3500 });
+    } finally {
+      setDirectBusy(false);
+    }
+  };
+
+  const onClearDirect = async () => {
+    setDirectBusy(true);
+    try {
+      const r = await cloudClearCredential({ provider: "direct" });
+      if (r?.status !== "success" || !r.data) throw new Error(r?.message || t("settings.unknownError"));
+      setProviderStatuses(prev => ({ ...prev, direct: r.data! }));
+      setAlistUrlInput("");
+      setAlistTokenInput("");
+      toaster.toast({ title: t("settings.directAlist"), body: t("settings.directCleared"), duration: 2500 });
+    } catch (e: any) {
+      toaster.toast({ title: t("settings.directAlist"), body: t("settings.providerOpFail", { message: e?.message || t("settings.unknownError") }), duration: 3000 });
+    } finally {
+      setDirectBusy(false);
+    }
+  };
 
   const onBaiduAuth = async () => {
     try {
@@ -326,6 +426,97 @@ function AccountSettings({ login, loginLoading, clearingLogin, onClearLogin, sav
             </ButtonItem>
           </PanelSectionRow>
         )}
+      </PanelSection>
+
+      <PanelSection title={t("settings.quark")}>
+        <PanelSectionRow>
+          <div style={{ fontSize: 12, lineHeight: 1.5 }}>
+            {providersLoading
+              ? t("settings.checkingAuth")
+              : providerStatuses.quark?.logged_in
+                ? t("settings.quarkAuthed", { name: providerStatuses.quark.account_name || t("settings.quarkUser") })
+                : t("settings.quarkNone")}
+          </div>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <TextField
+            label={t("settings.quarkCookieLabel")}
+            description={t("settings.quarkCookieHint")}
+            bIsPassword
+            value={quarkCookieInput}
+            disabled={quarkBusy}
+            onChange={e => setQuarkCookieInput(e.target.value)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <div style={{ display: "flex", gap: 8 }}>
+            <div style={{ flex: 1 }}>
+              <ButtonItem layout="below" onClick={onSaveQuark} disabled={quarkBusy}>
+                {t("settings.quarkSave")}
+              </ButtonItem>
+            </div>
+            {(providerStatuses.quark?.has_cookie || providerStatuses.quark?.logged_in) && (
+              <div style={{ flex: 1 }}>
+                <ButtonItem layout="below" onClick={onClearQuark} disabled={quarkBusy}>
+                  {t("settings.quarkClear")}
+                </ButtonItem>
+              </div>
+            )}
+          </div>
+        </PanelSectionRow>
+      </PanelSection>
+
+      <PanelSection title={t("settings.directAlist")}>
+        <PanelSectionRow>
+          <div style={{ fontSize: 12, lineHeight: 1.5 }}>
+            {providerStatuses.direct?.alist_url
+              ? t("settings.directConfigured", { url: providerStatuses.direct.alist_url })
+              : t("settings.directPublicOnly")}
+          </div>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <TextField
+            label={t("settings.directUrlLabel")}
+            description={t("settings.directUrlHint")}
+            value={alistUrlInput}
+            disabled={directBusy}
+            onChange={e => setAlistUrlInput(e.target.value)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <TextField
+            label={t("settings.directTokenLabel")}
+            description={t("settings.directTokenHint")}
+            bIsPassword
+            value={alistTokenInput}
+            disabled={directBusy}
+            onChange={e => setAlistTokenInput(e.target.value)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <div style={{ display: "flex", gap: 8 }}>
+            <div style={{ flex: 1 }}>
+              <ButtonItem layout="below" onClick={onSaveDirect} disabled={directBusy}>
+                {t("settings.directSave")}
+              </ButtonItem>
+            </div>
+            {providerStatuses.direct?.alist_url && (
+              <div style={{ flex: 1 }}>
+                <ButtonItem layout="below" onClick={onClearDirect} disabled={directBusy}>
+                  {t("settings.directClear")}
+                </ButtonItem>
+              </div>
+            )}
+          </div>
+        </PanelSectionRow>
+      </PanelSection>
+
+      <PanelSection title={t("settings.publicProviders")}>
+        <PanelSectionRow>
+          <div style={{ fontSize: 12, lineHeight: 1.5 }} className="nfd-muted">
+            {t("settings.publicProvidersHint")}
+          </div>
+        </PanelSectionRow>
       </PanelSection>
     </PageView>
   );

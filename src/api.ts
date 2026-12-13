@@ -41,6 +41,7 @@ export type CatalogItem = {
   title_zh: string;
   title_en: string;
   platform: string;
+  openpath?: string;
   cover_url: string;
   down_url: string;
   pwd: string;
@@ -147,10 +148,33 @@ export type ArtworkAsset = {
 export const getPanelState = callable<[], ApiResponse<PanelStateSnapshot>>("tianyi_get_panel_state");
 export const checkLogin = callable<[{ force?: boolean }?], ApiResponse<LoginState>>("tianyi_check_login");
 export const clearLogin = callable<[], ApiResponse<LoginState>>("tianyi_clear_login");
+export type CloudProviderCredentialStatus = {
+  provider: string;
+  requires_auth: boolean;
+  logged_in: boolean;
+  account_name: string;
+  message: string;
+  alist_url?: string;
+  has_token?: boolean;
+  has_cookie?: boolean;
+};
+
 export const baiduGetAuthUrl = callable<[], ApiResponse<{ url: string }>>("baidu_get_auth_url");
 export const baiduExchangeCode = callable<[{ code: string }], ApiResponse<{}>>("baidu_exchange_code");
 export const baiduCheckLogin = callable<[], ApiResponse<LoginState>>("baidu_check_login");
 export const baiduClearLogin = callable<[], ApiResponse<{}>>("baidu_clear_login");
+export const cloudProviderStatus = callable<
+  [{ provider?: string }?],
+  ApiResponse<{ providers: Record<string, CloudProviderCredentialStatus> }>
+>("cloud_provider_status");
+export const cloudSaveCredential = callable<
+  [{ provider: string; cookie?: string; access_token?: string; alist_url?: string }],
+  ApiResponse<CloudProviderCredentialStatus>
+>("cloud_save_credential");
+export const cloudClearCredential = callable<
+  [{ provider: string }],
+  ApiResponse<CloudProviderCredentialStatus>
+>("cloud_clear_credential");
 export const qrStart = callable<[], ApiResponse<QrState>>("tianyi_qr_start");
 export const qrStatus = callable<[string], ApiResponse<QrState>>("tianyi_qr_status");
 export const qrStop = callable<[string], ApiResponse<QrState>>("tianyi_qr_stop");
@@ -164,7 +188,10 @@ export const listCatalog = callable<
 export const getSettings = callable<[], ApiResponse<SettingsData>>("get_settings");
 export const setSettings = callable<[Partial<SettingsData>], ApiResponse<SettingsData>>("set_settings");
 export const listMediaMounts = callable<[], ApiResponse<{ mounts: StorageMount[] }>>("list_media_mounts");
-export const deleteArchive = callable<[{ file_path: string }], ApiResponse<{ deleted: string }>>("delete_archive");
+export const deleteArchive = callable<
+  [{ file_path: string; task_id?: string }],
+  ApiResponse<{ deleted: string; deleted_paths?: string[]; skipped?: string }>
+>("delete_archive");
 export const getCatalogVersion = callable<[], ApiResponse<CatalogVersion>>("get_catalog_version");
 export const updateCatalog = callable<[payload?: { source?: string }], ApiResponse<{ total: number; queued: boolean }>>("update_catalog");
 export type CatalogSource = { id: string; name: string; count: number; refreshing: boolean; error: string; updated_at: number; description: string };
@@ -302,6 +329,11 @@ export interface DownloadTask {
   file_name: string; file_size: number; status: string;
   progress: number; speed: number; completed: number; total: number;
   error: string;
+  pending_count?: number;
+  active_file?: string;
+  file_path?: string;
+  rom_path?: string;
+  has_extracted_archives?: boolean;
   // 自动解压
   extract_task_id?: string;
   extract_status?: string;    // "running" | "complete" | "failed"
@@ -317,9 +349,69 @@ export interface DownloadTask {
   compat_tool?: string;
 }
 
+/** 把后端、网盘或 aria2 的原始错误转成可操作的中文；已经可读的中文原样保留。 */
+export function formatDownloadErrorMessage(raw: string): string {
+  const text = String(raw ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return "请检查网络或网盘登录状态";
+
+  if (/shareexpirederror|share has expired|share expired|分享已过期|分享已失效/i.test(text)) {
+    return "分享链接已过期或已失效，请更换有效分享后再试";
+  }
+  if (/人机验证|captcha|需要浏览器验证|安全验证|verify\s*required/i.test(text)) {
+    return /[\u4e00-\u9fff]/.test(text)
+      ? text
+      : "当前分享触发人机验证，请先在浏览器中打开该分享链接完成验证后重试";
+  }
+  if (/百度网盘/.test(text)) {
+    const han = text.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+    if (han >= 6 && /请|失败|需要|无效|过期|授权|验证|提取码|限流/.test(text)) return text;
+    return "百度网盘访问失败，请在设置中重新授权百度网盘，或确认分享链接有效";
+  }
+  if (/夸克网盘|\bquark\b/i.test(text)) {
+    const han = text.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+    if (han >= 6 && /请|失败|需要|无效|过期|cookie|容量|提取码|限流/i.test(text)) return text;
+    return "夸克网盘 Cookie 未配置或已失效，请在设置 → 账号中重新保存夸克 Cookie";
+  }
+  if (/123\s*云盘|\b123pan\b/i.test(text)) {
+    const han = text.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+    if (han >= 6 && /请|失败|需要|无效|过期|提取码|限流|流量|验证/i.test(text)) return text;
+    return "123 云盘分享访问受限或流量已达上限，请确认提取码有效或稍后重试";
+  }
+  if (/城通网盘|\bctfile\b/i.test(text)) {
+    const han = text.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+    if (han >= 6 && /请|失败|需要|无效|过期|提取码|密码|限流|队列|验证/i.test(text)) return text;
+    return "城通网盘直链获取失败，请检查提取码或稍后重试";
+  }
+  if (/openlist|alist|直链服务/i.test(text)) {
+    const han = text.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+    if (han >= 6 && /请|失败|需要|无效|过期|地址|密码|token|连接/i.test(text)) return text;
+    return "OpenList / AList 服务连接或鉴权失败，请检查设置中的服务地址与 Token";
+  }
+  if (/loginexpirederror|login expired|登录已过期|登录态已过期|登录态失效/i.test(text)) {
+    return "网盘登录已过期，请到设置中重新登录后再下载";
+  }
+  if (/userstatusfreezed|已冻结|status\s*=\s*400/i.test(text)) {
+    return /[\u4e00-\u9fff]/.test(text)
+      ? text
+      : "分享资源或分享者账号异常（HTTP 400），请更换其他游戏来源";
+  }
+  if (/ssl\/tls|\bssl\b|\btls\b|certificate|证书|status\s*=\s*403|\bhttp\/?\s*403\b|\b403\b/i.test(text)) {
+    return "连接被拒绝或证书校验失败（TLS/403），请检查网络和系统时间后重试";
+  }
+  if (/(?:exe|appimage)\s+not\s+found|解压失败|\b7zz\b|steam\s*(?:shortcut|client|未能识别)|快捷方式/i.test(text)) {
+    return /[\u4e00-\u9fff]/.test(text) ? text : "解压完成但未找到可启动的游戏程序或缺少运行环境";
+  }
+  if (/未找到匹配/.test(text)) {
+    return "未找到匹配的文件，请确认分享内容和游戏版本是否一致";
+  }
+  if (/[\u4e00-\u9fff]/.test(text)) return text;
+  return "下载失败，请检查网络或网盘登录状态后重试";
+}
+
 export const downloadStart = callable<
-  [{ share_url: string; file_id?: string; file_name: string; file_size?: number;
-     game_id?: string; game_title?: string; access_code?: string }],
+  [{ share_url: string; file_id?: string; file_name?: string; file_size?: number;
+     game_id?: string; game_title?: string; access_code?: string;
+     openpath?: string; platform?: string }],
   ApiResponse<DownloadTask>
 >("download_start");
 

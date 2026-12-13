@@ -5,6 +5,20 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
 
+function loadApiHelpers() {
+  const code = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src/api.ts'), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(code, {
+    exports,
+    require: () => ({ callable: () => () => {} }),
+  }, { filename: 'api.ts' });
+  return exports;
+}
+
+const apiHelpers = loadApiHelpers();
+
 function harness() {
   const cache = new Map();
   const intervals = new Map();
@@ -14,7 +28,10 @@ function harness() {
   const api = {
     downloadPoll: async () => ({ status: 'success', data: {} }),
     downloadPause: async () => ({ status: 'error', message: 'RPC unavailable' }),
+    downloadResume: async () => ({ status: 'success', data: { task_id: 't', status: 'downloading' } }),
     downloadCancel: async () => ({ status: 'error', message: 'RPC unavailable' }),
+    downloadList: async () => ({ status: 'success', data: { tasks: [] } }),
+    formatDownloadErrorMessage: apiHelpers.formatDownloadErrorMessage,
     getSettings: async () => ({ data: { auto_delete_after_install: true } }),
     deleteArchive: async payload => calls.push(['delete', payload]),
     importApplied: async payload => { calls.push(['import', payload]); return { status: 'success' }; },
@@ -485,7 +502,7 @@ test('toolbox helpers format storage, filter roms, and gate verified updates', (
   assert.equal(model.STORAGE_CLEAN_TARGETS.logs, 'logs');
   assert.equal(model.STORAGE_CLEAN_TARGETS.orphanedShadercache, 'orphaned_shadercache');
   assert.equal(model.STORAGE_CLEAN_TARGETS.orphanedCompatdata, 'orphaned_compatdata');
-  assert.equal(model.APP_VERSION, '0.5.3');
+  assert.equal(model.APP_VERSION, '0.5.4');
   const api = fs.readFileSync(path.join(__dirname, '../src/api.ts'), 'utf8');
   assert.match(api, /export const toolboxRepairCovers = callable/);
   assert.match(api, /toolbox_repair_covers/);
@@ -539,6 +556,188 @@ function mountLibraryTabs(h, tabs) {
   ret2.type.type();
 }
 
+function failToasts(calls) {
+  return calls.filter(entry => entry[0] === 'toast' && String(entry[1]?.title || '').startsWith('下载失败'));
+}
+
+test('download failure notifies once, keeps the task, and does not delete the archive', async () => {
+  const h = harness();
+  const poller = h.load('downloadPoller').getDownloadPoller();
+  const store = h.load('downloadStore');
+  h.api.downloadPoll = async () => ({
+    status: 'success',
+    data: {
+      task_id: 't',
+      status: 'failed',
+      game_id: 'game',
+      game_title: '塞尔达',
+      error: 'ShareExpiredError: share has expired',
+      file_path: '/tmp/game.zip',
+    },
+  });
+  poller.addTask('t');
+  const tick = [...h.intervals.values()][0];
+  await tick();
+  await tick();
+  const toasts = failToasts(h.calls);
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0][1].title, '下载失败：塞尔达');
+  assert.equal(toasts[0][1].duration, 5000);
+  assert.match(toasts[0][1].body, /分享链接已过期/);
+  assert.equal(store.getDownloadQueue().length, 1);
+  assert.equal(store.getDownloadQueue()[0].status, 'failed');
+  assert.equal(h.calls.filter(entry => entry[0] === 'delete').length, 0);
+});
+
+test('resume and cancel clear failure notification so the same task can toast again', async () => {
+  const h = harness();
+  const poller = h.load('downloadPoller').getDownloadPoller();
+  const store = h.load('downloadStore');
+  h.api.downloadPoll = async () => ({
+    status: 'success',
+    data: { task_id: 't', status: 'failed', game_id: 'game', error: 'LoginExpiredError' },
+  });
+  poller.addTask('t');
+  await [...h.intervals.values()][0]();
+  assert.equal(failToasts(h.calls).length, 1);
+
+  h.api.downloadResume = async () => ({ status: 'success', data: { task_id: 't', status: 'downloading', game_id: 'game' } });
+  await poller.resumeTask('t');
+  await [...h.intervals.values()][0]();
+  assert.equal(failToasts(h.calls).length, 2);
+  assert.equal(store.getDownloadQueue().length, 1);
+  assert.equal(h.calls.filter(entry => entry[0] === 'delete').length, 0);
+
+  h.api.downloadCancel = async () => ({ status: 'success', data: { cancelled: true } });
+  await poller.cancelTask('t');
+  assert.equal(store.getDownloadQueue().length, 0);
+  poller.addTask('t');
+  await [...h.intervals.values()][0]();
+  assert.equal(failToasts(h.calls).length, 3);
+  assert.equal(h.calls.filter(entry => entry[0] === 'delete').length, 0);
+});
+
+test('resumeAll reloads paused tasks without polling them', async () => {
+  const h = harness();
+  const poller = h.load('downloadPoller').getDownloadPoller();
+  const store = h.load('downloadStore');
+  h.api.downloadList = async () => ({
+    status: 'success',
+    data: {
+      tasks: [
+        { task_id: 'paused', status: 'paused', game_id: 'game' },
+        { task_id: 'live', status: 'downloading', game_id: 'game' },
+      ],
+    },
+  });
+  await poller.resumeAll();
+  assert.equal(store.getDownloadQueue().length, 2);
+  assert.equal(h.intervals.size, 1);
+  assert.equal(store.getDownloadQueue().find(task => task.task_id === 'paused').status, 'paused');
+  assert.equal(failToasts(h.calls).length, 0);
+});
+
+test('formatDownloadErrorMessage turns raw cloud errors into actionable Chinese', () => {
+  const { formatDownloadErrorMessage } = apiHelpers;
+  assert.match(formatDownloadErrorMessage('ShareExpiredError'), /更换有效分享/);
+  assert.match(formatDownloadErrorMessage('share has expired'), /分享链接已过期/);
+  assert.match(formatDownloadErrorMessage('LoginExpiredError'), /重新登录/);
+  assert.match(formatDownloadErrorMessage('登录已过期'), /设置中重新登录/);
+  assert.match(formatDownloadErrorMessage('SSL/TLS handshake failure'), /TLS\/403/);
+  assert.match(formatDownloadErrorMessage('status=403'), /证书校验失败/);
+  assert.match(formatDownloadErrorMessage('HTTP 403 Forbidden'), /TLS\/403/);
+  assert.match(formatDownloadErrorMessage('百度网盘'), /重新授权/);
+  assert.equal(formatDownloadErrorMessage('百度网盘未授权或登录已过期，请在设置中重新授权百度网盘'), '百度网盘未授权或登录已过期，请在设置中重新授权百度网盘');
+  assert.match(formatDownloadErrorMessage('exe not found in archive'), /未找到可启动的游戏程序/);
+  assert.match(formatDownloadErrorMessage('未找到匹配文件（目标: game.zip）'), /未找到匹配的文件/);
+  assert.match(formatDownloadErrorMessage('quark cookie expired'), /夸克网盘 Cookie/);
+  assert.equal(
+    formatDownloadErrorMessage('夸克网盘临时转存目录空间不足，请清理后重试'),
+    '夸克网盘临时转存目录空间不足，请清理后重试',
+  );
+  assert.match(formatDownloadErrorMessage('123pan rate limit'), /123 云盘分享访问受限/);
+  assert.match(formatDownloadErrorMessage('ctfile direct error'), /城通网盘直链获取失败/);
+  assert.match(formatDownloadErrorMessage('AList token invalid'), /OpenList \/ AList/);
+  assert.match(formatDownloadErrorMessage('captcha verify required'), /人机验证/);
+  assert.match(formatDownloadErrorMessage('status=400 (code=22)'), /HTTP 400/);
+  assert.match(formatDownloadErrorMessage('UserStatusFreezed'), /HTTP 400|冻结/);
+  assert.equal(
+    formatDownloadErrorMessage('123云盘需要人机验证，请先用浏览器打开分享后再试'),
+    '123云盘需要人机验证，请先用浏览器打开分享后再试',
+  );
+  assert.equal(formatDownloadErrorMessage('分享内没有可下载文件'), '分享内没有可下载文件');
+  assert.equal(
+    formatDownloadErrorMessage('百度网盘需要安全验证，请先用浏览器打开该分享链接通过验证后再重试'),
+    '百度网盘需要安全验证，请先用浏览器打开该分享链接通过验证后再重试',
+  );
+});
+
+test('InstallOverlay passes openpath and platform into downloadStart', () => {
+  const file = path.join(__dirname, '../src/library/InstallOverlay.tsx');
+  const source = fs.readFileSync(file, 'utf8');
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let start = null;
+  let formatted = 0;
+  function visit(node) {
+    if (ts.isCallExpression(node)) {
+      const name = ts.isIdentifier(node.expression) ? node.expression.text : '';
+      if (name === 'downloadStart') start = node.arguments[0];
+      if (name === 'formatDownloadErrorMessage') formatted += 1;
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+  assert.ok(start && ts.isObjectLiteralExpression(start));
+  const props = new Map();
+  for (const prop of start.properties) {
+    const propName = prop.name && ts.isIdentifier(prop.name) ? prop.name.text : '';
+    props.set(propName, prop);
+  }
+  const openpath = props.get('openpath');
+  assert.ok(openpath && ts.isPropertyAssignment(openpath));
+  assert.equal(openpath.initializer.getText(sf), 'String(activeGame.openpath || game.openpath || "").trim()');
+  assert.ok(props.has('platform'));
+  assert.ok(formatted >= 2);
+  assert.doesNotMatch(source, /\|\|\s*"unknown"/);
+});
+
+test('failed resume does not drop failure notification state and direct ROM skips auto-delete', async () => {
+  const h = harness();
+  const poller = h.load('downloadPoller').getDownloadPoller();
+  let polls = 0;
+  h.api.downloadPoll = async () => {
+    polls += 1;
+    return { status: 'success', data: { task_id: 't1', game_title: 'Game', status: 'failed', error: 'HTTP 403' } };
+  };
+  poller.addTask('t1');
+  const tick = [...h.intervals.values()][0];
+  await tick();
+  assert.equal(failToasts(h.calls).length, 1);
+
+  h.api.downloadResume = async () => ({ status: 'error', message: '百度网盘未授权' });
+  await poller.resumeTask('t1');
+  // Failed resume must show formatted error toast and NOT clear fail notification
+  assert.match(h.calls.at(-1)[1].body, /百度网盘未授权/);
+  poller.addTask('t1');
+  await [...h.intervals.values()][0]();
+  assert.equal(failToasts(h.calls).length, 1);
+
+  // Direct ROM / has_extracted_archives=false must never call deleteArchive
+  let deleted = 0;
+  h.api.getSettings = async () => ({ status: 'success', data: { auto_delete_after_install: true } });
+  h.api.deleteArchive = async () => { deleted += 1; return { status: 'success', data: { deleted: 'x' } }; };
+  await poller._handleTaskDone('rom1', {
+    task_id: 'rom1',
+    status: 'complete',
+    extract_status: 'complete',
+    import_status: 'complete',
+    file_path: '/dl/GoW.iso',
+    rom_path: '/dl/GoW.iso',
+    has_extracted_archives: false,
+  });
+  assert.equal(deleted, 0);
+});
+
 test('missing AllGames trips the library tab breaker and other splice bails do not', () => {
   const benign = libraryHarness();
   benign.tabs.startLibraryTabManager();
@@ -554,4 +753,34 @@ test('missing AllGames trips the library tab breaker and other splice bails do n
   const attempts = broken.counts.after;
   broken.patches[0].fn({ path: '/library', children: { type() { return null; } } });
   assert.equal(broken.counts.after, attempts);
+});
+
+test('SettingsPage wires Quark cookie and OpenList/AList provider credentials cleanly', () => {
+  const file = path.join(__dirname, '../src/SettingsPage.tsx');
+  const source = fs.readFileSync(file, 'utf8');
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const calls = new Set();
+  function visit(node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      calls.add(node.expression.text);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+  for (const name of ['cloudProviderStatus', 'cloudSaveCredential', 'cloudClearCredential']) {
+    assert.ok(calls.has(name), `SettingsPage should call ${name}`);
+  }
+  assert.match(source, /providerStatuses\.quark\?\.has_cookie/);
+  // Clear handlers must gate UI clear state on status === "success"
+  const clearQuarkFn = source.slice(source.indexOf('onClearQuark'), source.indexOf('onSaveDirect'));
+  const clearDirectFn = source.slice(source.indexOf('onClearDirect'), source.indexOf('onBaiduAuth'));
+  assert.match(clearQuarkFn, /status\s*!==\s*"success"/);
+  assert.match(clearDirectFn, /status\s*!==\s*"success"/);
+  const { cloudProviderStatus, cloudSaveCredential, cloudClearCredential } = apiHelpers;
+  assert.equal(typeof cloudProviderStatus, 'function');
+  assert.equal(typeof cloudSaveCredential, 'function');
+  assert.equal(typeof cloudClearCredential, 'function');
+  const dlStackSrc = fs.readFileSync(path.join(__dirname, '../src/library/DownloadStack.tsx'), 'utf8');
+  assert.match(dlStackSrc, /重试安装/);
+  assert.match(dlStackSrc, /formatDownloadErrorMessage/);
 });
