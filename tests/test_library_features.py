@@ -18,7 +18,7 @@ import installed_games
 class TempWorkspace(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.manager = EmulatorManager(self.root / 'games', self.root / 'state')
         self.env = patch.dict(os.environ, {'DECKY_USER_HOME': str(self.root)})
         self.env.start()
@@ -206,7 +206,7 @@ class EmulatorTests(TempWorkspace):
 
 class FeatureTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(); self.root = Path(self.temp.name)
+        self.temp = tempfile.TemporaryDirectory(); self.root = Path(self.temp.name).resolve()
         self.env = patch.dict(os.environ, {'DECKY_USER_HOME': str(self.root)}); self.env.start()
         self.plugin = LibraryFeatures()
         self.plugin._install_base = lambda: str(self.root / 'games')

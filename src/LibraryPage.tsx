@@ -1,35 +1,54 @@
 import CatalogSourcesPanel from "./CatalogSourcesPanel";
-import { useCatalogRevision } from "./catalogUpdates";
+import { commitCatalogRefresh, useCatalogRevision, usePendingCatalogUpdate } from "./catalogUpdates";
 import { useCardColumns, PageShell, PageTabs, ActionButton as ButtonItem, SelectField as DropdownItem, Section as PanelSection } from "./ui";
 import LibraryDashboard from "./LibraryDashboard";
 import { EMU_MANAGER_ROUTE } from "./routes";
 import { Navigation } from "@decky/ui";
 /* ═══════════════════════════════════════════
-   NewFreedeck — 游戏库 (Tab 缓存 + 分页加载)
+   NewFreedeck — 游戏库 (Tab 状态保留 + 统一检索 + 窗口化焦点)
    ═══════════════════════════════════════════ */
 
 import { SteamSpinner, Focusable, TextField } from "@decky/ui";
 import { toaster } from "@decky/api";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
-import { getShelfGames, getPlatformGames, getCuratedShelf, listCatalog, playLaterList, playLaterRemove } from "./api";
+import { getShelfGames, getPlatformGames, getCuratedShelf, listCatalog, playLaterList, playLaterRemove, playLaterAdd } from "./api";
 import { ShelfView, useNearViewport } from "./library/ShelfView";
 import { CoverFallback, GameCard, getLibraryFocusClassName } from "./library/GameCard";
 import { InstallOverlay } from "./library/InstallOverlay";
 import { EmulatorTab } from "./EmulatorTab";
 import type { EmulatorMode } from "./EmulatorTab";
 import { EmuPlatformGrid, EMU_PLATFORM_CSS } from "./EmuPlatformTab";
-import { CarouselBanner } from "./library/CarouselBanner";
-import type { CarouselBannerItem } from "./library/CarouselBanner";
-import { focusNavigableElement, focusNavigableElementWithRetry, focusSearchField } from "./library/focus";
+import {
+  DIR_DOWN,
+  DIR_LEFT,
+  DIR_RIGHT,
+  DIR_UP,
+  focusNavigableElement,
+  focusNavigableElementWithRetry,
+  focusSearchField,
+  prefersReducedMotion,
+  resolveGridNavigation,
+} from "./library/focus";
+import {
+  computeCardWindow,
+  computeLoadMoreFocusIndex,
+  deriveCatalogViewPhase,
+  getLibraryTabState,
+  patchLibraryTabState,
+  resolveFocusedCardIndex,
+} from "./libraryState";
 import { LIBRARY_CSS, FOCUS_TRIGGER_CSS } from "./styles";
 import type { CatalogItem, DownloadTask, PlayLaterItem } from "./api";
 import { upsertDownload } from "./downloadStore";
 import { getDownloadPoller } from "./downloadPoller";
+import { useI18n } from "./i18n";
 
-
-const TAB_ORDER = ["installed", "home", "pc", "emulator", "search", "pool", "later", "sources"];
-const TAB_META: Record<string, string> = {
-  installed: "我的游戏", home: "发现", pc: "PC游戏", emulator: "模拟器游戏", search: "搜索", pool: "资源池", later: "稍后再玩", sources: "来源",
+const TAB_ORDER = ["installed", "home", "pc", "emulator", "search", "later", "sources"];
+const TAB_META_ZH: Record<string, string> = {
+  installed: "我的游戏", home: "发现", pc: "PC游戏", emulator: "模拟器游戏", search: "搜索与目录", later: "稍后再玩", sources: "来源",
+};
+const TAB_META_EN: Record<string, string> = {
+  installed: "My Games", home: "Discover", pc: "PC Games", emulator: "Emulators", search: "Catalog & Search", later: "Play Later", sources: "Sources",
 };
 
 const EMU_PLATFORM_TABS: { id: EmulatorMode; title: string }[] = [
@@ -50,8 +69,12 @@ const EMU_PLATFORM_TABS: { id: EmulatorMode; title: string }[] = [
    ═══════════════════════════════════════════ */
 
 export default function LibraryPage({ initialPlatform }: { initialPlatform?: EmulatorMode } = {}) {
+  const { locale } = useI18n();
+  const isEn = locale === "en";
+  const tabMeta = isEn ? TAB_META_EN : TAB_META_ZH;
   const catalogRevision = useCatalogRevision();
-  const [sourceFilter, setSourceFilter] = useState("all");
+  const pendingCatalogUpdate = usePendingCatalogUpdate();
+  const [sourceFilter, setSourceFilter] = useState(() => getLibraryTabState("search").source || "all");
   const [refreshKey, setRefreshKey] = useState(0);
   const [tab, setTab] = useState(initialPlatform ? "emulator" : "home");
   const [mode, setMode] = useState<"normal" | "emulator">(initialPlatform ? "emulator" : "normal");
@@ -68,20 +91,27 @@ export default function LibraryPage({ initialPlatform }: { initialPlatform?: Emu
 
   const [selectedGame, setSelectedGame] = useState<CatalogItem | null>(null);
   const [sourceRect, setSourceRect] = useState<DOMRect | null>(null);
+  const [overlayToken, setOverlayToken] = useState(0);
+  const overlayTokenRef = useRef(0);
   const lastFocusedCardRef = useRef<HTMLElement | null>(null);
 
   const handleOpen = useCallback((item: CatalogItem, el: HTMLElement) => {
-    // 保存当前聚焦的卡片，关闭安装页后恢复
+    const token = ++overlayTokenRef.current;
     lastFocusedCardRef.current = el.closest(".freedeck-library-grid-card") as HTMLElement | null;
-    setSourceRect(el.getBoundingClientRect()); setSelectedGame(item);
+    setOverlayToken(token);
+    setSourceRect(el.getBoundingClientRect());
+    setSelectedGame(item);
   }, []);
-  const handleClose = useCallback(() => {
-    setSelectedGame(null); setSourceRect(null);
-    // 恢复焦点到之前选中的卡片
+  const handleClose = useCallback((closedToken?: number) => {
+    if (typeof closedToken === "number" && closedToken !== overlayTokenRef.current) return;
+    setSelectedGame(null);
+    setSourceRect(null);
     const restoreEl = lastFocusedCardRef.current;
     if (restoreEl) {
       lastFocusedCardRef.current = null;
-      setTimeout(() => focusNavigableElement(restoreEl), 80);
+      const delay = prefersReducedMotion() ? 0 : 80;
+      if (delay === 0) focusNavigableElement(restoreEl);
+      else setTimeout(() => focusNavigableElement(restoreEl), delay);
     }
   }, []);
 
@@ -185,16 +215,28 @@ export default function LibraryPage({ initialPlatform }: { initialPlatform?: Emu
   }, [catalogRevision]);
 
   const normalTabs = TAB_ORDER.map(id => ({
-    id, title: TAB_META[id],
+    id, title: tabMeta[id] || id,
     content: (id === "home" || id === "pc") && showSpinner ? spinner
+      : (id === "home" || id === "pc") && loadError && games.length === 0 ? (
+        <PanelSection>
+          <div role="alert">{loadError}</div>
+          <ButtonItem onClick={() => { cacheRef.current.delete(id); void loadFirst(id as "home" | "pc"); }}>
+            {isEn ? "Retry" : "重试"}
+          </ButtonItem>
+        </PanelSection>
+      )
       : id === "installed" ? <LibraryDashboard />
       : id === "home" ? <HomeTab games={games} onOpen={handleOpen} initialFocus={tabFocusIndexRef.current === 0} onInitialFocused={() => { tabFocusIndexRef.current = 1; }} />
-      : id === "pc"   ? <GridTab games={games} hasMore={hasMore} loadingMore={loadingMore} onLoadMore={loadPcMore} onOpen={handleOpen} autoFocusFirst={tabFocusIndexRef.current === 0} onAutoFocused={() => { tabFocusIndexRef.current = 1; }} />
+      : id === "pc" ? <GridTab games={games} hasMore={hasMore} loadingMore={loadingMore} onLoadMore={loadPcMore} onOpen={handleOpen} autoFocusFirst={tabFocusIndexRef.current === 0} onAutoFocused={() => { tabFocusIndexRef.current = 1; }} />
       : id === "emulator" ? <EmulatorTab onOpen={handleOpen} onEnterEmulatorMode={handleEnterEmulatorMode} autoFocusFirst={tabFocusIndexRef.current === 0} onAutoFocused={() => { tabFocusIndexRef.current = 1; }} />
-      : id === "search" ? <SearchPool key="search" onOpen={handleOpen} />
-      : id === "sources" ? <CatalogSourcesPanel onBrowse={source => { setSourceFilter(source); setTab("pool"); }} />
+      : id === "search" ? <SearchPool key="search-unified" initialSource={sourceFilter} browse onOpen={handleOpen} />
+      : id === "sources" ? <CatalogSourcesPanel onBrowse={source => {
+        setSourceFilter(source);
+        patchLibraryTabState("search", { source });
+        setTab("search");
+      }} />
       : id === "later" ? <PlayLaterTab onOpen={handleOpen} />
-      : id === "pool" ? <SearchPool key={`pool-${sourceFilter}`} initialSource={sourceFilter} browse onOpen={handleOpen} /> : empty,
+      : empty,
   }));
 
   const emuTabs = EMU_PLATFORM_TABS.map(p => ({
@@ -209,17 +251,26 @@ export default function LibraryPage({ initialPlatform }: { initialPlatform?: Emu
     <PageShell className="nf-library-root">
       <style>{LIBRARY_CSS}{FOCUS_TRIGGER_CSS}{EMU_PLATFORM_CSS}{NF_CSS}</style>
 
-      {loadError && (tab === "home" || tab === "pc") && (
-        <PanelSection><div role="alert">{loadError}</div><ButtonItem onClick={() => {
-          cacheRef.current.delete(tab); void loadFirst(tab as "home" | "pc");
-        }}>重新加载</ButtonItem></PanelSection>
-      )}
       {mode === "emulator" && <div style={{ display: "flex", gap: 12, padding: "0 16px" }}>
-        <ButtonItem onClick={handleEmulatorBack}>返回全部平台</ButtonItem>
-        <ButtonItem onClick={() => Navigation.Navigate(EMU_MANAGER_ROUTE)}>管理模拟器 / 导入 ROM</ButtonItem>
+        <ButtonItem onClick={handleEmulatorBack}>{isEn ? "Back to Platforms" : "返回全部平台"}</ButtonItem>
+        <ButtonItem onClick={() => Navigation.Navigate(EMU_MANAGER_ROUTE)}>{isEn ? "Manage Emulators / Import ROM" : "管理模拟器 / 导入 ROM"}</ButtonItem>
       </div>}
-      <div className="nfd-catalog-toolbar"><span className="nfd-muted">本地目录优先 · 新内容在后台更新</span>
-        <ButtonItem onClick={() => { cacheRef.current.clear(); setRefreshKey(value => value + 1); window.dispatchEvent(new Event("newfreedeck-catalog-changed")); }}>刷新列表</ButtonItem>
+      <div className="nfd-catalog-toolbar">
+        <span className="nfd-muted">
+          {pendingCatalogUpdate
+            ? (isEn ? "New catalog updates ready in background." : "后台已获取新目录内容，可按需更新视图")
+            : (isEn ? "Local catalog first · background updates won't interrupt focus" : "本地目录优先 · 后台更新不打断当前浏览")}
+        </span>
+        <div style={{ display: "flex", gap: 8 }}>
+          {pendingCatalogUpdate && (
+            <ButtonItem className="is-primary" onClick={() => commitCatalogRefresh()}>
+              {isEn ? "View New Content" : "查看新增内容"}
+            </ButtonItem>
+          )}
+          <ButtonItem onClick={() => { cacheRef.current.clear(); setRefreshKey(value => value + 1); commitCatalogRefresh(); }}>
+            {isEn ? "Refresh Current View" : "刷新当前列表"}
+          </ButtonItem>
+        </div>
       </div>
       <PageTabs
         tabs={tabs}
@@ -237,8 +288,13 @@ export default function LibraryPage({ initialPlatform }: { initialPlatform?: Emu
       )}
 
       {selectedGame && sourceRect && (
-        <InstallOverlay game={selectedGame} sourceRect={sourceRect} onClose={handleClose}
-          onStartDownload={handleStartDownload} />
+        <InstallOverlay
+          key={`${selectedGame.game_id}:${overlayToken}`}
+          game={selectedGame}
+          sourceRect={sourceRect}
+          onClose={() => handleClose(overlayToken)}
+          onStartDownload={handleStartDownload}
+        />
       )}
 
       {/* 书架区 */}
@@ -287,12 +343,15 @@ const DEFAULT_PLATFORM = "all";
 const DEFAULT_GENRE = "all";
 const DEFAULT_SOURCE = "all";
 
-function SearchPool({ onOpen, browse = false, initialSource = DEFAULT_SOURCE }: { onOpen: (item: CatalogItem, el: HTMLElement) => void; browse?: boolean; initialSource?: string }) {
+function SearchPool({ onOpen, browse = true, initialSource = DEFAULT_SOURCE }: { onOpen: (item: CatalogItem, el: HTMLElement) => void; browse?: boolean; initialSource?: string }) {
+  const { locale } = useI18n();
+  const isEn = locale === "en";
   const catalogRevision = useCatalogRevision();
-  const [query, setQuery] = useState("");
-  const [platform, setPlatform] = useState(DEFAULT_PLATFORM);
-  const [genre, setGenre] = useState(DEFAULT_GENRE);
-  const [source, setSource] = useState(initialSource);
+  const initialState = getLibraryTabState("search");
+  const [query, setQuery] = useState(initialState.query);
+  const [platform, setPlatform] = useState(initialState.platform || DEFAULT_PLATFORM);
+  const [genre, setGenre] = useState(initialState.genre || DEFAULT_GENRE);
+  const [source, setSource] = useState(initialSource !== DEFAULT_SOURCE ? initialSource : (initialState.source || DEFAULT_SOURCE));
   const [results, setResults] = useState<CatalogItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -303,31 +362,60 @@ function SearchPool({ onOpen, browse = false, initialSource = DEFAULT_SOURCE }: 
   const [genres, setGenres] = useState<string[]>([]);
   const [sources, setSources] = useState<string[]>([]);
   const [retry, setRetry] = useState(0);
+  const { gridRef, columns } = useCardColumns();
+  const cardWidth = 133;
+  const [anchorIndex, setAnchorIndex] = useState(initialState.anchorIndex);
   const requestGeneration = useRef(0);
   const moreBusy = useRef(false);
+  const resultsCountRef = useRef(0);
+  const columnsRef = useRef(columns);
+  columnsRef.current = columns;
+  const lastFocusedColRef = useRef(0);
+  const pendingRestoreIndexRef = useRef<number | null>(null);
+  const didRestoreRef = useRef(false);
   const searchCardRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const searchInputRef = useRef<HTMLDivElement>(null);
   const dropdown1Ref = useRef<HTMLDivElement>(null);
   const dropdown2Ref = useRef<HTMLDivElement>(null);
   const dropdown3Ref = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    resultsCountRef.current = results.length;
+  }, [results.length]);
+
+  useEffect(() => {
+    if (initialSource !== source && initialSource !== DEFAULT_SOURCE) {
+      setSource(initialSource);
+    }
+  }, [initialSource]);
+
+  useEffect(() => {
+    patchLibraryTabState("search", { query, platform, genre, source });
+  }, [query, platform, genre, source]);
+
   const fetchPage = useCallback(async (next: number, generation: number) => {
     try {
       const r = await listCatalog({ query: query.trim(), platform, genre, source, page: next, page_size: 50 });
       if (generation !== requestGeneration.current) return;
-      if (r?.status !== "success" || !r.data) throw new Error(r?.message || "目录加载失败");
-      setResults(prev => next === 1 ? r.data!.items : [...prev, ...r.data!.items]);
+      if (r?.status !== "success" || !r.data) throw new Error(r?.message || (isEn ? "Catalog load failed" : "目录加载失败"));
+      const items = r.data.items;
+      if (next > 1 && items.length) {
+        pendingRestoreIndexRef.current = computeLoadMoreFocusIndex(
+          resultsCountRef.current, items.length, lastFocusedColRef.current, columnsRef.current,
+        );
+      }
+      setResults(prev => next === 1 ? items : [...prev, ...items]);
       setPage(next); setHasMore(r.data.has_more); setTotal(r.data.total);
       setGenres(r.data.genres || []); setSources(r.data.sources || []);
       setError("");
     } catch (e: any) {
-      if (generation === requestGeneration.current) setError(e?.message || "目录加载失败，请重试");
+      if (generation === requestGeneration.current) setError(e?.message || (isEn ? "Catalog load failed, retry" : "目录加载失败，请重试"));
     } finally {
       if (generation === requestGeneration.current) {
         setLoading(false); setLoadingMore(false); moreBusy.current = false;
       }
     }
-  }, [query, platform, genre, source]);
+  }, [query, platform, genre, source, isEn]);
 
   useEffect(() => {
     const generation = ++requestGeneration.current;
@@ -354,6 +442,7 @@ function SearchPool({ onOpen, browse = false, initialSource = DEFAULT_SOURCE }: 
 
   // ── 导航辅助 ──
   const focusResultCard = useCallback((idx: number) => {
+    setAnchorIndex(idx);
     const wrapper = searchCardRefs.current.get(idx);
     if (!wrapper) return false;
     return focusNavigableElementWithRetry(
@@ -362,116 +451,195 @@ function SearchPool({ onOpen, browse = false, initialSource = DEFAULT_SOURCE }: 
   }, []);
 
   const focusSearchInput = useCallback(() => focusSearchField(searchInputRef.current), []);
+  const focusFilterColumn = useCallback((col: number) => {
+    const refs = [dropdown1Ref.current, dropdown2Ref.current, dropdown3Ref.current];
+    const target = refs[Math.max(0, Math.min(refs.length - 1, col))];
+    return focusNavigableElementWithRetry(() => target);
+  }, []);
 
-  const { gridRef, columns } = useCardColumns();
-  const cardWidth = 133;
+  const cardWindow = useMemo(
+    () => computeCardWindow(results.length, anchorIndex, columns),
+    [results.length, anchorIndex, columns],
+  );
+  const visibleResults = useMemo(
+    () => results.slice(cardWindow.start, cardWindow.end),
+    [results, cardWindow.start, cardWindow.end],
+  );
 
-  // 结果网格导航：LEFT/RIGHT 行内移动；UP 第一行→搜索栏；DOWN 跨行
+  // 切回标签或刷新后恢复焦点到同一卡片 (U05/U13)；加载更多后恢复同列焦点 (U08)
+  useEffect(() => {
+    if (loading || loadingMore || results.length === 0) return;
+    if (pendingRestoreIndexRef.current != null) {
+      const target = Math.max(0, Math.min(results.length - 1, pendingRestoreIndexRef.current));
+      pendingRestoreIndexRef.current = null;
+      focusResultCard(target);
+      return;
+    }
+    if (!didRestoreRef.current) {
+      didRestoreRef.current = true;
+      const saved = getLibraryTabState("search");
+      if (saved.focusedGameId || saved.anchorIndex > 0) {
+        const idx = resolveFocusedCardIndex(results, saved.focusedGameId, saved.anchorIndex);
+        if (idx >= 0) focusResultCard(idx);
+      }
+    }
+  }, [loading, loadingMore, results, focusResultCard]);
+
+  const handleCardFocus = useCallback((idx: number) => {
+    lastFocusedColRef.current = idx % Math.max(1, columns);
+    setAnchorIndex(idx);
+    patchLibraryTabState("search", {
+      anchorIndex: idx,
+      focusedGameId: results[idx]?.game_id || "",
+    });
+  }, [columns, results]);
+
+  // 统一网格方向键导航：第一行上键回到对应筛选列，末行不失焦，LoadMore 回同列 (U06/U07)
   const onNavigateResults = useCallback((idx: number, btn: number) => {
-    const count = results.length;
-    if (count === 0) return false;
-    if (btn === 11) { // LEFT
-      if (idx > 0) return focusResultCard(idx - 1);
-      return false;
-    }
-    if (btn === 12) { // RIGHT
-      if (idx + 1 < count) return focusResultCard(idx + 1);
-      return false;
-    }
-    if (btn === 9) { // UP
-      if (idx >= columns) return focusResultCard(idx - columns);
-      return focusSearchInput();
-    }
-    if (btn === 10) { // DOWN
-      const below = idx + columns;
-      if (below < count) return focusResultCard(below);
-      return false;
-    }
+    const nav = resolveGridNavigation({
+      index: idx,
+      count: results.length,
+      columns,
+      button: btn,
+    });
+    if (nav.type === "card") return focusResultCard(nav.index);
+    if (nav.type === "header") return focusFilterColumn(nav.column) || focusSearchInput();
     return false;
-  }, [results, columns, focusResultCard, focusSearchInput]);
+  }, [results.length, columns, focusResultCard, focusFilterColumn, focusSearchInput]);
+
+  const viewPhase = deriveCatalogViewPhase({
+    loading,
+    error,
+    count: results.length,
+    requireQuery: !browse,
+    query,
+  });
 
   return (
     <div style={{ minWidth: 0 }}>
       {/* 搜索栏 — TextField */}
-      <div ref={searchInputRef} style={{ padding: "12px 0", flexShrink: 0 }}>
-        <TextField
-          label=""
-          description=""
-          value={query}
-          onChange={(e: any) => setQuery(e?.target?.value || "")}
-        />
-        {query && <ButtonItem onClick={() => setQuery("")}>清除搜索</ButtonItem>}
+      <div
+        ref={searchInputRef}
+        style={{ padding: "12px 0", flexShrink: 0, display: "flex", gap: 8, alignItems: "center" }}
+        onKeyDown={(e: any) => {
+          if (e.key === "ArrowDown" && !focusFilterColumn(0) && results.length) focusResultCard(0);
+        }}
+      >
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <TextField
+            label=""
+            description=""
+            value={query}
+            onChange={(e: any) => setQuery(e?.target?.value || "")}
+          />
+        </div>
+        {query && <ButtonItem onClick={() => setQuery("")}>{isEn ? "Clear" : "清除搜索"}</ButtonItem>}
       </div>
 
       {/* 筛选栏 — 平台 / 类型 / 来源 横向排列 */}
       <div style={{ padding: "0 0 10px", flexShrink: 0, display: "flex", gap: 8 }}>
-        <div ref={dropdown1Ref} style={{ flex: 1, minWidth: 0 }}>
-          <DropdownItem
-            label="平台"
-            rgOptions={PLATFORM_OPTIONS}
-            selectedOption={platform}
-            onChange={(opt) => setPlatform(String(opt.data))}
-            strDefaultLabel="全部"
-          />
-        </div>
-        <div ref={dropdown2Ref} style={{ flex: 1, minWidth: 0 }}>
-          <DropdownItem
-            label="类型"
-            rgOptions={[{ data: "all", label: "全部" }, ...genres.map(g => ({ data: g, label: g }))]}
-            selectedOption={genre}
-            onChange={(opt) => setGenre(String(opt.data))}
-            strDefaultLabel="全部"
-          />
-        </div>
-        <div ref={dropdown3Ref} style={{ flex: 1, minWidth: 0 }}>
-          <DropdownItem
-            label="来源"
-            rgOptions={[{ data: "all", label: "全部" }, ...sources.map(s => ({ data: s, label: s === "t" ? "天翼云盘" : s }))]}
-            selectedOption={source}
-            onChange={(opt) => setSource(String(opt.data))}
-            strDefaultLabel="全部"
-          />
-        </div>
+        {[
+          {
+            ref: dropdown1Ref,
+            label: isEn ? "Platform" : "平台",
+            options: PLATFORM_OPTIONS,
+            selected: platform,
+            onSelect: (val: string) => setPlatform(val),
+          },
+          {
+            ref: dropdown2Ref,
+            label: isEn ? "Genre" : "类型",
+            options: [{ data: "all", label: isEn ? "All" : "全部" }, ...genres.map(g => ({ data: g, label: g }))],
+            selected: genre,
+            onSelect: (val: string) => setGenre(val),
+          },
+          {
+            ref: dropdown3Ref,
+            label: isEn ? "Source" : "来源",
+            options: [{ data: "all", label: isEn ? "All" : "全部" }, ...sources.map(s => ({ data: s, label: s === "t" ? "天翼云盘" : s }))],
+            selected: source,
+            onSelect: (val: string) => setSource(val),
+          },
+        ].map((flt, colIdx) => (
+          <Focusable
+            key={flt.label}
+            ref={flt.ref}
+            style={{ flex: 1, minWidth: 0 }}
+            onGamepadDirection={(e: CustomEvent) => {
+              const btn = Number(e?.detail?.button ?? -1);
+              if (btn === DIR_UP) { focusSearchInput(); e.preventDefault?.(); return; }
+              if (btn === DIR_DOWN && results.length > 0) {
+                focusResultCard(Math.min(colIdx, results.length - 1));
+                e.preventDefault?.();
+              }
+            }}
+          >
+            <DropdownItem
+              label={flt.label}
+              rgOptions={flt.options}
+              selectedOption={flt.selected}
+              onChange={(opt) => flt.onSelect(String(opt.data))}
+              strDefaultLabel={isEn ? "All" : "全部"}
+            />
+          </Focusable>
+        ))}
       </div>
 
-      <div style={{ fontSize: 12, color: "#8b929a", paddingBottom: 8 }}>共 {total} 款游戏 · 已显示 {results.length} 款</div>
-      {error && <div role="alert">{error}<ButtonItem onClick={() => results.length ? loadMore() : setRetry(v => v + 1)}>重试</ButtonItem></div>}
-      {/* 结果列表 */}
+      <div style={{ fontSize: 12, color: "#8b929a", paddingBottom: 8 }}>
+        {isEn ? `${total} games · ${results.length} loaded` : `共 ${total} 款游戏 · 已显示 ${results.length} 款`}
+      </div>
+      {/* 互斥状态视图 (U12) */}
       <div style={{ paddingBottom: 40 }}>
-        {loading ? (
+        {viewPhase === "loading" ? (
           <div style={{ display: "flex", justifyContent: "center", padding: 40 }}>
             <SteamSpinner style={{ width: 32, height: 32 }} />
           </div>
-        ) : !browse && !query.trim() ? (
-          <div style={{ textAlign: "center", padding: 60, color: "#8b929a", fontSize: 13 }}>
-            输入游戏名称开始搜索
+        ) : viewPhase === "error" ? (
+          <div role="alert" style={{ padding: 24, textAlign: "center" }}>
+            <div style={{ marginBottom: 10 }}>{error}</div>
+            <ButtonItem onClick={() => setRetry(v => v + 1)}>{isEn ? "Retry" : "重试"}</ButtonItem>
           </div>
-        ) : results.length === 0 ? (
+        ) : viewPhase === "prompt" ? (
           <div style={{ textAlign: "center", padding: 60, color: "#8b929a", fontSize: 13 }}>
-            未找到匹配的游戏
+            {isEn ? "Enter a title or pick filters above" : "输入游戏名称或选择上方条件浏览"}
+          </div>
+        ) : viewPhase === "empty" ? (
+          <div style={{ textAlign: "center", padding: 60, color: "#8b929a", fontSize: 13 }}>
+            {isEn ? "No matching games found" : "未找到匹配的游戏"}
           </div>
         ) : (
-          <div ref={gridRef} style={{
-            display: "grid",
-            gridTemplateColumns: `repeat(${columns}, ${cardWidth}px)`,
-            justifyContent: "center",
-            gap: 24,
-          }}>
-            {results.map((item, i) => (
-              <GameCard
-                key={item.game_id || i}
-                item={item}
-                gridIndex={i}
-                columns={columns}
-                priority={i < 4}
-                onNavigate={onNavigateResults}
-                onOpen={onCardOpen}
-                cardRefs={searchCardRefs}
-              />
-            ))}
-          </div>
+          <>
+            {error && <div role="alert" style={{ marginBottom: 10 }}>{error}<ButtonItem onClick={loadMore}>{isEn ? "Retry Load More" : "重试加载更多"}</ButtonItem></div>}
+            {cardWindow.topSpacerPx > 0 && <div style={{ height: cardWindow.topSpacerPx }} aria-hidden="true" />}
+            <div ref={gridRef} style={{
+              display: "grid",
+              gridTemplateColumns: `repeat(${columns}, ${cardWidth}px)`,
+              justifyContent: "center",
+              gap: 24,
+            }}>
+              {visibleResults.map((item, localIdx) => {
+                const globalIdx = cardWindow.start + localIdx;
+                return (
+                  <GameCard
+                    key={item.game_id || globalIdx}
+                    item={item}
+                    gridIndex={globalIdx}
+                    columns={columns}
+                    priority={globalIdx < 4}
+                    onNavigate={onNavigateResults}
+                    onOpen={onCardOpen}
+                    onFocusIndex={handleCardFocus}
+                    cardRefs={searchCardRefs}
+                  />
+                );
+              })}
+            </div>
+            {cardWindow.bottomSpacerPx > 0 && <div style={{ height: cardWindow.bottomSpacerPx }} aria-hidden="true" />}
+          </>
         )}
-        {hasMore && !loading && <ButtonItem disabled={loadingMore} onClick={loadMore}>{loadingMore ? "加载中…" : "加载更多"}</ButtonItem>}
+        {hasMore && viewPhase === "results" && !loading && (
+          <ButtonItem disabled={loadingMore} onClick={loadMore}>{loadingMore ? (isEn ? "Loading…" : "加载中…") : (isEn ? "Load More" : "加载更多")}</ButtonItem>
+        )}
       </div>
     </div>
   );
@@ -546,23 +714,23 @@ function HomeTab({ games, onOpen, initialFocus, onInitialFocused }: {
   const makeOnNavigate = useCallback((rowId: number) => {
     return (idx: number, btn: number) => {
       const count = shelfRegistry.current.get(rowId)?.items.length ?? 0;
-      if (btn === 11) {
+      if (btn === DIR_LEFT) {
         if (idx > 0) return focusAt(rowId, idx - 1);
         const prev = neighborRow(rowId, -1);
         const prevCount = prev < 0 ? 0 : (shelfRegistry.current.get(prev)?.items.length ?? 0);
         return prevCount > 0 && focusAt(prev, prevCount - 1);
       }
-      if (btn === 12) {
+      if (btn === DIR_RIGHT) {
         if (idx + 1 < count) return focusAt(rowId, idx + 1);
         const next = neighborRow(rowId, 1);
         return next >= 0 && focusAt(next, 0);
       }
-      if (btn === 9) {
+      if (btn === DIR_UP) {
         const prev = neighborRow(rowId, -1);
         const prevCount = prev < 0 ? 0 : (shelfRegistry.current.get(prev)?.items.length ?? 0);
         return prevCount > 0 && focusAt(prev, Math.min(idx, prevCount - 1));
       }
-      if (btn === 10) {
+      if (btn === DIR_DOWN) {
         const next = neighborRow(rowId, 1);
         const nextCount = next < 0 ? 0 : (shelfRegistry.current.get(next)?.items.length ?? 0);
         return nextCount > 0 && focusAt(next, Math.min(idx, nextCount - 1));
@@ -719,23 +887,31 @@ function GridTab({ games, hasMore, loadingMore, onLoadMore, onOpen, autoFocusFir
 }) {
   const cardRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const { gridRef, columns: GRID_COLS } = useCardColumns();
-  const lastFocusedCardIndexRef = useRef(0);
+  const [anchorIndex, setAnchorIndex] = useState(() => getLibraryTabState("pc").anchorIndex);
+  const prevCountRef = useRef(games.length);
+  const lastFocusedColRef = useRef(0);
   const pendingRestoreIndexRef = useRef<number | null>(null);
   const gameCount = games.length;
-  const LOAD_MORE_IDX = -1;                   // 固定哨兵索引，不受 games 增长影响
+  const LOAD_MORE_IDX = -1;
   const loadMoreActive = hasMore && !loadingMore;
-  const total = gameCount + (loadMoreActive ? 1 : 0);
+  const cardWindow = useMemo(
+    () => computeCardWindow(gameCount, anchorIndex, GRID_COLS),
+    [gameCount, anchorIndex, GRID_COLS],
+  );
+  const visibleGames = useMemo(
+    () => games.slice(cardWindow.start, cardWindow.end),
+    [games, cardWindow.start, cardWindow.end],
+  );
 
-  // 清理超出范围的卡片 ref（games 增长后旧哨兵已无用）
   useEffect(() => {
     const map = cardRefs.current;
     for (const key of map.keys()) {
-      if (key !== LOAD_MORE_IDX && key >= gameCount) map.delete(key);
+      if (key !== LOAD_MORE_IDX && (key < cardWindow.start || key >= cardWindow.end)) map.delete(key);
     }
-  }, [gameCount]);
+  }, [cardWindow.start, cardWindow.end]);
 
-  // 聚焦辅助：rAF 延迟确保 Decky 内部焦点释放后再设置
   const focusEl = useCallback((idx: number) => {
+    if (idx !== LOAD_MORE_IDX) setAnchorIndex(idx);
     return focusNavigableElementWithRetry(() => {
       const wrapper = cardRefs.current.get(idx);
       return wrapper?.querySelector(".freedeck-library-grid-card-button") as HTMLElement | null;
@@ -743,28 +919,34 @@ function GridTab({ games, hasMore, loadingMore, onLoadMore, onOpen, autoFocusFir
   }, []);
 
   const handleCardFocus = useCallback((idx: number) => {
-    lastFocusedCardIndexRef.current = idx;
-  }, []);
+    lastFocusedColRef.current = idx % Math.max(1, GRID_COLS);
+    setAnchorIndex(idx);
+    patchLibraryTabState("pc", {
+      anchorIndex: idx,
+      focusedGameId: games[idx]?.game_id || "",
+    });
+  }, [GRID_COLS, games]);
 
   const restoreFocusedCard = useCallback((idx: number | null) => {
     if (idx == null || gameCount <= 0) return false;
     const safe = Math.max(0, Math.min(idx, gameCount - 1));
-    lastFocusedCardIndexRef.current = safe;
     return focusEl(safe);
   }, [focusEl, gameCount]);
 
-  // Tab 切换后聚焦第一个游戏卡片
   useEffect(() => {
     if (!autoFocusFirst || gameCount === 0 || loadingMore) return;
+    const saved = getLibraryTabState("pc");
+    const targetIdx = resolveFocusedCardIndex(games, saved.focusedGameId, saved.anchorIndex);
+    const delay = prefersReducedMotion() ? 0 : 100;
     const t = setTimeout(() => {
-      if (focusEl(0)) onAutoFocused();
-    }, 100);
+      if (focusEl(Math.max(0, targetIdx))) onAutoFocused();
+    }, delay);
     return () => clearTimeout(t);
-  }, [autoFocusFirst, gameCount, loadingMore, focusEl, onAutoFocused]);
+  }, [autoFocusFirst, gameCount, loadingMore, focusEl, onAutoFocused, games]);
 
   const handleLoadMore = useCallback(() => {
     if (loadingMore || !hasMore) return;
-    // 加载后焦点跳到第一张新卡片
+    prevCountRef.current = gameCount;
     pendingRestoreIndexRef.current = gameCount;
     onLoadMore();
   }, [gameCount, hasMore, loadingMore, onLoadMore]);
@@ -772,50 +954,25 @@ function GridTab({ games, hasMore, loadingMore, onLoadMore, onOpen, autoFocusFir
   useEffect(() => {
     if (loadingMore) return;
     if (pendingRestoreIndexRef.current == null) return;
-    const restoreIndex = pendingRestoreIndexRef.current;
+    const added = Math.max(0, gameCount - prevCountRef.current);
+    const restoreIndex = added > 0
+      ? computeLoadMoreFocusIndex(prevCountRef.current, added, lastFocusedColRef.current, GRID_COLS)
+      : pendingRestoreIndexRef.current;
     pendingRestoreIndexRef.current = null;
     restoreFocusedCard(restoreIndex);
-  }, [games.length, loadingMore, restoreFocusedCard]);
+  }, [gameCount, loadingMore, restoreFocusedCard, GRID_COLS]);
 
-  // 统一导航（游戏卡片 + 加载更多按钮为同一焦点组）
   const onNavigate = useCallback((idx: number, btn: number) => {
-    // ── 当前焦点在「加载更多」按钮上 ──
-    if (idx === LOAD_MORE_IDX) {
-      if (btn === 9) { // UP → 跳回最后一行最后一个卡片
-        const lastCard = gameCount - 1;
-        if (lastCard >= 0) { restoreFocusedCard(lastCard); return true; }
-        return false;
-      }
-      // LEFT(11) / RIGHT(12) / DOWN(10): 焦点停留
-      return false;
-    }
-
-    // ── 当前焦点在游戏卡片上 ──
-    const row = Math.floor(idx / GRID_COLS);
-    const col = idx % GRID_COLS;
-    let next = -1;
-
-    if (btn === 11) { // LEFT
-      if (col > 0) next = idx - 1;
-    } else if (btn === 12) { // RIGHT
-      if (col < GRID_COLS - 1 && idx + 1 < gameCount) next = idx + 1;
-    } else if (btn === 9) { // UP
-      if (row > 0) next = idx - GRID_COLS;
-    } else if (btn === 10) { // DOWN
-      const below = idx + GRID_COLS;
-      if (below < gameCount) {
-        next = below;
-      } else if (loadMoreActive) {
-        lastFocusedCardIndexRef.current = idx;
-        focusEl(LOAD_MORE_IDX);
-        return true;
-      }
-    }
-
-    if (next >= 0 && next < gameCount) {
-      focusEl(next);
-      return true;
-    }
+    const nav = resolveGridNavigation({
+      index: idx,
+      count: gameCount,
+      columns: GRID_COLS,
+      button: btn,
+      loadMoreIndex: LOAD_MORE_IDX,
+      hasLoadMore: loadMoreActive,
+    });
+    if (nav.type === "card") return focusEl(nav.index);
+    if (nav.type === "load_more") return focusEl(LOAD_MORE_IDX);
     return false;
   }, [gameCount, GRID_COLS, loadMoreActive, focusEl]);
 
@@ -824,100 +981,117 @@ function GridTab({ games, hasMore, loadingMore, onLoadMore, onOpen, autoFocusFir
       if (el && games[idx]?.game_id === item.game_id) { onOpen(item, el); return; }
   }, [games, onOpen]);
 
-
-
-  if (total === 0) return <div style={{ display:"flex",justifyContent:"center",padding:60,color:"#8b929a",fontSize:13 }}>暂无游戏</div>;
+  if (gameCount === 0 && !loadMoreActive) {
+    return <div style={{ display:"flex",justifyContent:"center",padding:60,color:"#8b929a",fontSize:13 }}>暂无游戏</div>;
+  }
 
   return (
-    <div ref={gridRef} style={{
-      display: "grid",
-      gridTemplateColumns: `repeat(${GRID_COLS}, ${GRID_CARD_W}px)`,
-      columnGap: GRID_GAP, rowGap: 37, justifyContent: "center",
-      padding: "20px 0 40px",
-    }}>
-      {games.map((item, i) => (
-        <GameCard key={item.game_id || i} item={item} gridIndex={i}
-          columns={GRID_COLS} priority={i < 4}
-          onNavigate={onNavigate} onOpen={onCardOpen} cardRefs={cardRefs}
-          onFocusIndex={handleCardFocus} />
-      ))}
-      {hasMore && (
-        <div
-          ref={(el) => { if (el) cardRefs.current.set(LOAD_MORE_IDX, el); }}
-          className="freedeck-library-load-more-card"
-          style={{ width: GRID_CARD_W, height: 200 }}
-        >
-          <Focusable
-            className="freedeck-library-grid-card-button"
-            focusClassName={getLibraryFocusClassName() || undefined}
-            onOKButton={loadingMore ? undefined : handleLoadMore}
-            onOKActionDescription={loadingMore ? undefined : "加载更多"}
-            onGamepadDirection={(e: CustomEvent) => {
-              const btn = Number(e?.detail?.button ?? -1);
-              // UP → 回到最后一行最后一个卡片
-              if (btn === 9) {
-                const last = gameCount - 1;
-                if (last >= 0) {
-                  restoreFocusedCard(last);
-                  e.preventDefault?.();
-                }
-              }
-              // LEFT/RIGHT/DOWN: 焦点停留
-            }}
-            style={{
-              width: "100%", height: 200, minHeight: 200, maxHeight: 200,
-              padding: 0, borderRadius: 0, border: "none",
-              background: "transparent", display: "block",
-              pointerEvents: loadingMore ? "none" : "auto",
-              opacity: loadingMore ? 0.6 : 1,
-        } as any}
+    <div>
+      {cardWindow.topSpacerPx > 0 && <div style={{ height: cardWindow.topSpacerPx }} aria-hidden="true" />}
+      <div ref={gridRef} style={{
+        display: "grid",
+        gridTemplateColumns: `repeat(${GRID_COLS}, ${GRID_CARD_W}px)`,
+        columnGap: GRID_GAP, rowGap: 37, justifyContent: "center",
+        padding: "20px 0 40px",
+      }}>
+        {visibleGames.map((item, localIdx) => {
+          const globalIdx = cardWindow.start + localIdx;
+          return (
+            <GameCard key={item.game_id || globalIdx} item={item} gridIndex={globalIdx}
+              columns={GRID_COLS} priority={globalIdx < 4}
+              onNavigate={onNavigate} onOpen={onCardOpen} cardRefs={cardRefs}
+              onFocusIndex={handleCardFocus} />
+          );
+        })}
+        {hasMore && (
+          <div
+            ref={(el) => { if (el) cardRefs.current.set(LOAD_MORE_IDX, el); }}
+            className="freedeck-library-load-more-card"
+            style={{ width: GRID_CARD_W, height: 200 }}
           >
-            <div className="freedeck-library-grid-card-frame freedeck-library-load-more-card-frame"
-              style={{ width: "100%", height: "100%" }}>
-              <div className="freedeck-library-load-more-card-inner">
-                <div className="freedeck-library-load-more-card-title">
-                  {loadingMore ? "加载中..." : "加载更多"}
-                </div>
-                <div className="freedeck-library-load-more-card-subtitle">
-                  {loadingMore ? "请稍候" : "继续获取更多资源"}
+            <Focusable
+              className="freedeck-library-grid-card-button"
+              focusClassName={getLibraryFocusClassName() || undefined}
+              onOKButton={loadingMore ? undefined : handleLoadMore}
+              onOKActionDescription={loadingMore ? undefined : "加载更多"}
+              onGamepadDirection={(e: CustomEvent) => {
+                const btn = Number(e?.detail?.button ?? -1);
+                if (btn === DIR_UP) {
+                  const end = gameCount - 1;
+                    const width = Math.max(1, GRID_COLS);
+                    const last = end - (end % width - lastFocusedColRef.current + width) % width;
+                  if (last >= 0) {
+                    restoreFocusedCard(last);
+                    e.preventDefault?.();
+                  }
+                }
+              }}
+              style={{
+                width: "100%", height: 200, minHeight: 200, maxHeight: 200,
+                padding: 0, borderRadius: 0, border: "none",
+                background: "transparent", display: "block",
+                pointerEvents: loadingMore ? "none" : "auto",
+                opacity: loadingMore ? 0.6 : 1,
+              } as any}
+            >
+              <div className="freedeck-library-grid-card-frame freedeck-library-load-more-card-frame"
+                style={{ width: "100%", height: "100%" }}>
+                <div className="freedeck-library-load-more-card-inner">
+                  <div className="freedeck-library-load-more-card-title">
+                    {loadingMore ? "加载中..." : "加载更多"}
+                  </div>
+                  <div className="freedeck-library-load-more-card-subtitle">
+                    {loadingMore ? "请稍候" : "继续获取更多资源"}
+                  </div>
                 </div>
               </div>
-            </div>
-          </Focusable>
-        </div>
-      )}
+            </Focusable>
+          </div>
+        )}
+      </div>
+      {cardWindow.bottomSpacerPx > 0 && <div style={{ height: cardWindow.bottomSpacerPx }} aria-hidden="true" />}
     </div>
   );
 }
 
 /* ═══════════════════════════════════════════
-   PlayLaterTab — 稍后再玩网格 + 移除
+   PlayLaterTab — 稍后再玩网格 + 错误重试 + 撤销移除 (U11/U16)
    ═══════════════════════════════════════════ */
 
 function PlayLaterTab({ onOpen }: { onOpen: (item: CatalogItem, el: HTMLElement) => void }) {
+  const { locale } = useI18n();
+  const isEn = locale === "en";
   const { gridRef, columns: GRID_COLS } = useCardColumns();
   const [items, setItems] = useState<PlayLaterItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
   const [removingId, setRemovingId] = useState("");
+  const [lastRemoved, setLastRemoved] = useState<PlayLaterItem | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const cardRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const focusedRef = useRef(false);
 
-  // 挂载时加载稍后再玩列表
   useEffect(() => {
     let alive = true;
     (async () => {
       setLoading(true);
+      setError("");
       try {
         const r = await playLaterList();
-        if (alive && r?.status === "success") setItems((r.data?.items || []) as PlayLaterItem[]);
-      } catch {} finally {
+        if (!alive) return;
+        if (r?.status !== "success" || !r.data) {
+          throw new Error(r?.message || (isEn ? "Couldn't load Play Later list" : "无法读取稍后再玩列表"));
+        }
+        setItems((r.data.items || []) as PlayLaterItem[]);
+      } catch (e: any) {
+        if (alive) setError(String(e?.message || e));
+      } finally {
         if (alive) setLoading(false);
       }
     })();
     return () => { alive = false; };
-  }, []);
+  }, [reloadTick, isEn]);
 
-  // 首次有数据时聚焦第一张卡片
   useEffect(() => {
     if (focusedRef.current || items.length === 0) return;
     focusedRef.current = true;
@@ -926,7 +1100,7 @@ function PlayLaterTab({ onOpen }: { onOpen: (item: CatalogItem, el: HTMLElement)
       focusNavigableElementWithRetry(
         () => wrapper?.querySelector(".freedeck-library-grid-card-button") as HTMLElement | null,
       );
-    }, 150);
+    }, prefersReducedMotion() ? 0 : 120);
     return () => clearTimeout(t);
   }, [items.length]);
 
@@ -939,13 +1113,30 @@ function PlayLaterTab({ onOpen }: { onOpen: (item: CatalogItem, el: HTMLElement)
       if (r?.status !== "success") throw new Error(r?.message || "移除稍后再玩失败");
       if (!r.data?.removed) throw new Error(r.data?.message || "稍后再玩条目不存在");
       setItems(prev => prev.filter(it => it.play_later_id !== itemId));
-      toaster.toast({ title: "已移除稍后再玩", body: item.title_zh || item.title || "", duration: 2400 });
+      setLastRemoved(item);
+      toaster.toast({ title: isEn ? "Removed from Play Later" : "已移除稍后再玩", body: item.title_zh || item.title || "", duration: 2400 });
     } catch (e: any) {
-      toaster.toast({ title: "稍后再玩", body: String(e?.message || e), duration: 4000 });
+      toaster.toast({ title: isEn ? "Play Later" : "稍后再玩", body: String(e?.message || e), duration: 4000 });
     } finally {
       setRemovingId("");
     }
-  }, [removingId]);
+  }, [removingId, isEn]);
+
+  const handleUndoRemove = useCallback(async () => {
+    if (!lastRemoved) return;
+    const candidate = lastRemoved;
+    setLastRemoved(null);
+    try {
+      const r = await playLaterAdd({ item: candidate });
+      if (r?.status === "success" && r.data?.item) {
+        setItems(prev => [r.data!.item!, ...prev]);
+      } else {
+        setReloadTick(v => v + 1);
+      }
+    } catch (e: any) {
+      setError(String(e?.message || e));
+    }
+  }, [lastRemoved]);
 
   const focusCard = useCallback((idx: number) => {
     const wrapper = cardRefs.current.get(idx);
@@ -956,15 +1147,13 @@ function PlayLaterTab({ onOpen }: { onOpen: (item: CatalogItem, el: HTMLElement)
   }, []);
 
   const onNavigate = useCallback((idx: number, btn: number) => {
-    const count = items.length;
-    const row = Math.floor(idx / GRID_COLS);
-    const col = idx % GRID_COLS;
-    let next = -1;
-    if (btn === 11) { if (col > 0) next = idx - 1; }
-    else if (btn === 12) { if (col < GRID_COLS - 1 && idx + 1 < count) next = idx + 1; }
-    else if (btn === 9) { if (row > 0) next = idx - GRID_COLS; }
-    else if (btn === 10) { if (idx + GRID_COLS < count) next = idx + GRID_COLS; }
-    if (next >= 0 && next < count) return focusCard(next);
+    const nav = resolveGridNavigation({
+      index: idx,
+      count: items.length,
+      columns: GRID_COLS,
+      button: btn,
+    });
+    if (nav.type === "card") return focusCard(nav.index);
     return false;
   }, [items.length, GRID_COLS, focusCard]);
 
@@ -974,36 +1163,60 @@ function PlayLaterTab({ onOpen }: { onOpen: (item: CatalogItem, el: HTMLElement)
       if (el && items[idx]?.play_later_id === targetId) { onOpen(item, el); return; }
   }, [items, onOpen]);
 
+  const phase = deriveCatalogViewPhase({ loading, error, count: items.length });
 
-
-  if (loading) {
+  if (phase === "loading") {
     return <div style={{ display: "flex", justifyContent: "center", padding: 60 }}>
       <SteamSpinner style={{ width: 40, height: 40 }} />
     </div>;
   }
 
-  if (items.length === 0) {
+  if (phase === "error") {
+    return (
+      <div role="alert" style={{ textAlign: "center", padding: "60px 24px" }}>
+        <div style={{ marginBottom: 12, color: "#ff9e9e" }}>{error}</div>
+        <ButtonItem onClick={() => setReloadTick(v => v + 1)}>{isEn ? "Retry" : "重试"}</ButtonItem>
+      </div>
+    );
+  }
+
+  if (phase === "empty") {
     return (
       <div style={{ textAlign: "center", padding: "80px 40px", color: "#8b929a", fontSize: 13 }}>
-        还没有加入任何“稍后再玩”游戏。
+        {lastRemoved && (
+          <div style={{ marginBottom: 16 }}>
+            <ButtonItem onClick={() => void handleUndoRemove()}>
+              {isEn ? `Undo remove: ${lastRemoved.title_zh || lastRemoved.title}` : `撤销移除：${lastRemoved.title_zh || lastRemoved.title}`}
+            </ButtonItem>
+          </div>
+        )}
+        {isEn ? "Nothing saved to Play Later yet." : "还没有加入任何“稍后再玩”游戏。"}
       </div>
     );
   }
 
   return (
-    <div ref={gridRef} style={{
-      display: "grid",
-      gridTemplateColumns: `repeat(${GRID_COLS}, ${GRID_CARD_W}px)`,
-      columnGap: GRID_GAP, rowGap: 37, justifyContent: "center",
-      padding: "20px 0 40px",
-    }}>
-      {items.map((item, i) => (
-        <PlayLaterCard key={item.play_later_id || item.game_id || i}
-          item={item} gridIndex={i} columns={GRID_COLS} priority={i < 4}
-          onNavigate={onNavigate} onOpen={onCardOpen} cardRefs={cardRefs}
-          removing={removingId === item.play_later_id}
-          onRemove={() => handleRemove(item)} />
-      ))}
+    <div>
+      {lastRemoved && (
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 16px", background: "rgba(255,255,255,0.04)", marginBottom: 8 }}>
+          <span className="nfd-muted">{isEn ? `Removed "${lastRemoved.title_zh || lastRemoved.title}"` : `已移除「${lastRemoved.title_zh || lastRemoved.title}」`}</span>
+          <ButtonItem onClick={() => void handleUndoRemove()}>{isEn ? "Undo" : "撤销移除"}</ButtonItem>
+        </div>
+      )}
+      <div ref={gridRef} style={{
+        display: "grid",
+        gridTemplateColumns: `repeat(${GRID_COLS}, ${GRID_CARD_W}px)`,
+        columnGap: GRID_GAP, rowGap: 37, justifyContent: "center",
+        padding: "20px 0 40px",
+      }}>
+        {items.map((item, i) => (
+          <PlayLaterCard key={item.play_later_id || item.game_id || i}
+            item={item} gridIndex={i} columns={GRID_COLS} priority={i < 4}
+            onNavigate={onNavigate} onOpen={onCardOpen} cardRefs={cardRefs}
+            removing={removingId === item.play_later_id}
+            onRemove={() => handleRemove(item)} />
+        ))}
+      </div>
     </div>
   );
 }

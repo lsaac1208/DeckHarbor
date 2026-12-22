@@ -39,6 +39,7 @@ class EmulatorManager:
         self.base = Path(install_base).expanduser().resolve()
         self.state = Path(state_dir)
         self.registry = self.state / 'local_emulators.json'
+        self.verifications_file = self.state / 'emulator_verifications.json'
 
     def info(self, platform):
         if platform not in EMULATOR_PLATFORMS:
@@ -73,7 +74,36 @@ class EmulatorManager:
         data = self.registrations()
         data[platform] = {'executable': str(executable), 'registered_at': time.time()}
         atomic_json(self.registry, data)
+        self.clear_launch_verification(platform)
         return self.status(platform)
+
+    def _load_verifications(self):
+        if not self.verifications_file.exists():
+            return {}
+        try:
+            data = json.loads(self.verifications_file.read_text(encoding='utf-8'))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def mark_launch_verified(self, platform, executable=None):
+        self.info(platform)
+        exe = str(executable or self.executable(platform) or '').strip()
+        if not exe:
+            raise ValueError('请先安装或关联模拟器程序')
+        data = self._load_verifications()
+        data[platform] = {
+            'executable': str(Path(exe).expanduser().resolve(strict=False)),
+            'verified_at': time.time(),
+        }
+        atomic_json(self.verifications_file, data)
+        return self.status(platform)
+
+    def clear_launch_verification(self, platform):
+        data = self._load_verifications()
+        if platform in data:
+            del data[platform]
+            atomic_json(self.verifications_file, data)
 
     def status(self, platform):
         info = self.info(platform)
@@ -95,10 +125,32 @@ class EmulatorManager:
             firmware = [str(root / rel) for rel in candidates if (root / rel).is_file()]
         backup_root = self.state / 'emulator_config_backups' / platform
         backups = sorted(p.name for p in backup_root.iterdir() if (p / 'manifest.json').is_file()) if backup_root.exists() else []
+        config_ok = all(c['ok'] for c in checks[2:]) if len(checks) > 2 else True
+        ver = self._load_verifications().get(platform, {})
+        norm_exe = str(Path(executable).expanduser().resolve(strict=False)) if executable else ''
+        launch_verified = bool(executable and ver and str(ver.get('executable') or '') == norm_exe)
+        if not executable:
+            readiness_stage = 'not_found'
+            readiness_label = '未找到程序'
+            next_step = '请先下载安装或关联本地模拟器程序'
+        elif not config_ok:
+            readiness_stage = 'needs_config'
+            readiness_label = '待配置'
+            next_step = '已找到程序与权限；请点击「备份并应用推荐配置」'
+        elif not launch_verified:
+            readiness_stage = 'needs_launch_verify'
+            readiness_label = '待验证'
+            next_step = '配置已就绪；请在模拟器中心点击「启动模拟器」或实机启动一款游戏完成验证'
+        else:
+            readiness_stage = 'verified_launch'
+            readiness_label = '已验证启动'
+            next_step = '已通过启动与配置检查'
         return {'platform': platform, 'name': info['display'], 'adapter': info['adapter'], 'icon': info['icon'],
                 'installed': bool(executable), 'executable': executable or '', 'install_dir': str(root),
                 'external': platform in self.registrations(), 'checks': checks, 'firmware_files': firmware,
-                'guidance': GUIDANCE[platform], 'backup_count': len(backups), 'latest_backup': backups[-1] if backups else ''}
+                'guidance': GUIDANCE[platform], 'backup_count': len(backups), 'latest_backup': backups[-1] if backups else '',
+                'readiness_stage': readiness_stage, 'readiness_label': readiness_label,
+                'launch_verified': launch_verified, 'next_step': next_step}
 
     def backup(self, platform):
         self.info(platform)
@@ -229,4 +281,203 @@ class EmulatorManager:
         shutil.move(str(path), str(backup))
         from emulator_deploy import mark_user_removed
         mark_user_removed(platform)
+        self.clear_launch_verification(platform)
         return {'ok': True, 'message': '模拟器已移出安装目录，配置与存档保留在备份中', 'backup': str(backup)}
+
+    def preview_impact(self, platform, *, new_executable=''):
+        """更换/修复模拟器前预览受影响游戏、路径、参数及是否可安全批量修复 (E2 / T11)。"""
+        self.info(platform)
+        from installed_games import load_installed_games
+        target_exe = str(new_executable or self.executable(platform) or '').strip()
+        affected = []
+        for g in load_installed_games():
+            gid = str(g.get('game_id') or '')
+            if not gid or gid.endswith('_emulator'):
+                continue
+            plat = str(g.get('platform') or '').strip().lower()
+            if plat != platform:
+                continue
+            overrides = set(g.get('manual_overrides') or [])
+            rom_path = str(g.get('rom_path') or '').strip()
+            can_auto = ('launch_options' not in overrides and 'steam_exe' not in overrides and bool(rom_path))
+            reason = '' if can_auto else ('存在手工启动项覆盖，需玩家确认' if ('launch_options' in overrides or 'steam_exe' in overrides) else '缺少 ROM 路径记录，请单独重定位')
+            affected.append({
+                'game_id': gid,
+                'title': str(g.get('title') or gid),
+                'steam_appid': int(g.get('steam_appid', 0) or 0),
+                'steam_exe': str(g.get('steam_exe') or ''),
+                'rom_path': rom_path,
+                'launch_options': str(g.get('launch_options') or ''),
+                'can_auto_repair': can_auto,
+                'reason': reason,
+            })
+        return {
+            'platform': platform,
+            'current_executable': target_exe,
+            'affected_games': affected,
+        }
+
+    def repair_affected_shortcuts(self, platform, *, game_ids=None, confirm=False):
+        """更换模拟器后对用户确认且归属明确的关联 ROM 批量更新入口并保留布局/封面 (E2 / T11)。"""
+        if not confirm:
+            raise ValueError('批量更新模拟器入口必须经过用户确认 (confirm=True)')
+        self.info(platform)
+        new_exe = self.executable(platform)
+        if not new_exe:
+            raise ValueError('请先安装或关联该平台模拟器')
+        from installed_games import load_installed_games, save_installed_games, _normalize_runtime_appid
+        from install_pipeline import emulator_launch_options
+        from steam_shortcuts import find_active_steam_user_dir, write_shortcuts
+        from vdf import binary_load
+
+        target_ids = {str(x) for x in game_ids} if game_ids is not None else None
+        games = load_installed_games()
+        updated_games = []
+        skipped = []
+        sc_updates = {}
+        new_start_dir = str(Path(new_exe).parent)
+
+        for idx, g in enumerate(games):
+            gid = str(g.get('game_id') or '')
+            if not gid or gid.endswith('_emulator') or str(g.get('platform') or '').lower() != platform:
+                continue
+            if target_ids is not None and gid not in target_ids:
+                continue
+            overrides = set(g.get('manual_overrides') or [])
+            rom_path = str(g.get('rom_path') or '').strip()
+            if 'steam_exe' in overrides or 'launch_options' in overrides or not rom_path:
+                skipped.append({'game_id': gid, 'reason': 'manual_override_or_missing_rom'})
+                continue
+            new_opts = emulator_launch_options(platform, new_exe, rom_path)
+            rec = dict(g)
+            rec['steam_exe'] = new_exe
+            rec['start_dir'] = new_start_dir
+            rec['launch_options'] = new_opts
+            games[idx] = rec
+            updated_games.append(gid)
+            appid = _normalize_runtime_appid(rec.get('steam_appid', 0))
+            if appid:
+                sc_updates[appid] = (new_exe, new_start_dir, new_opts)
+
+        if updated_games:
+            save_installed_games(games)
+            user_info = find_active_steam_user_dir(strict=True)
+            user_dir = str(user_info.get('user_dir') or '')
+            sc_path = os.path.join(user_dir, 'config', 'shortcuts.vdf') if user_dir else ''
+            if sc_updates and sc_path and os.path.isfile(sc_path):
+                with open(sc_path, 'rb') as fh:
+                    vdf_data = binary_load(fh, raise_on_remaining=True)
+                sc_changed = False
+                for _k, sc in (vdf_data.get('shortcuts') or {}).items():
+                    if not isinstance(sc, dict):
+                        continue
+                    aid = _normalize_runtime_appid(sc.get('appid', 0))
+                    if aid in sc_updates:
+                        exe_u, sdir_u, opts_u = sc_updates[aid]
+                        sc['Exe'] = f'"{exe_u}"'
+                        sc['StartDir'] = f'"{sdir_u}"'
+                        sc['LaunchOptions'] = opts_u
+                        sc_changed = True
+                if sc_changed:
+                    write_shortcuts(sc_path, vdf_data)
+
+        return {
+            'updated_count': len(updated_games),
+            'updated_games': updated_games,
+            'skipped': skipped,
+        }
+
+    def list_backups(self):
+        """列出模拟器配置备份、固件备份与已移除模拟器备份（含路径、大小与保留策略 E2/T12）。"""
+        entries = []
+
+        def _dir_size(path_obj: Path) -> int:
+            total = 0
+            for r, _, files in os.walk(path_obj):
+                for fn in files:
+                    fp = Path(r) / fn
+                    try:
+                        if not fp.is_symlink() and fp.is_file():
+                            total += fp.stat().st_size
+                    except OSError:
+                        pass
+            return total
+
+        cfg_root = self.state / 'emulator_config_backups'
+        if cfg_root.is_dir():
+            for plat_dir in sorted(cfg_root.iterdir()):
+                if not plat_dir.is_dir():
+                    continue
+                for bdir in sorted(plat_dir.iterdir(), reverse=True):
+                    if bdir.is_dir() and (bdir / 'manifest.json').is_file():
+                        entries.append({
+                            'backup_id': bdir.name,
+                            'kind': 'config',
+                            'platform': plat_dir.name,
+                            'path': str(bdir),
+                            'size_bytes': _dir_size(bdir),
+                            'created_at': bdir.name[:15],
+                            'retention_policy': '按版本时间保留，可在还原后按需手动清理',
+                            'restorable': True,
+                        })
+
+        fw_root = self.state / 'firmware_backups'
+        if fw_root.is_dir():
+            for plat_dir in sorted(fw_root.iterdir()):
+                if not plat_dir.is_dir():
+                    continue
+                for bdir in sorted(plat_dir.iterdir(), reverse=True):
+                    if bdir.is_dir():
+                        entries.append({
+                            'backup_id': bdir.name,
+                            'kind': 'firmware',
+                            'platform': plat_dir.name,
+                            'path': str(bdir),
+                            'size_bytes': _dir_size(bdir),
+                            'created_at': bdir.name[:15],
+                            'retention_policy': '覆盖导入 BIOS/密钥前自动留存',
+                            'restorable': False,
+                        })
+
+        rem_root = self.state / 'removed_emulators'
+        if rem_root.is_dir():
+            for bdir in sorted(rem_root.iterdir(), reverse=True):
+                if bdir.is_dir():
+                    plat = bdir.name.split('-', 1)[0]
+                    entries.append({
+                        'backup_id': bdir.name,
+                        'kind': 'removed_emulator',
+                        'platform': plat,
+                        'path': str(bdir),
+                        'size_bytes': _dir_size(bdir),
+                        'created_at': bdir.name[len(plat) + 1:len(plat) + 16] if '-' in bdir.name else '',
+                        'retention_policy': '移除模拟器时保留配置与存档，确认无需回退后可清理',
+                        'restorable': False,
+                    })
+        return entries
+
+    def delete_backup(self, kind: str, backup_id: str, *, platform: str = ''):
+        if not backup_id or Path(backup_id).name != backup_id:
+            raise ValueError('无效的备份编号')
+        if kind == 'config':
+            self.info(platform)
+            base = (self.state / 'emulator_config_backups' / platform).resolve()
+        elif kind == 'firmware':
+            self.info(platform)
+            base = (self.state / 'firmware_backups' / platform).resolve()
+        elif kind == 'removed_emulator':
+            base = (self.state / 'removed_emulators').resolve()
+        else:
+            raise ValueError('不支持的备份类型')
+        target = (base / backup_id).resolve()
+        if not target.is_relative_to(base) or target == base or target.is_symlink() or not target.is_dir():
+            raise ValueError('备份目录不存在')
+        freed = 0
+        for r, _, files in os.walk(target):
+            for fn in files:
+                try:
+                    freed += (Path(r) / fn).stat().st_size
+                except OSError:
+                    pass
+        shutil.rmtree(target)
+        return {'deleted': True, 'freed_bytes': freed}

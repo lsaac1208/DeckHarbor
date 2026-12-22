@@ -99,7 +99,10 @@ class SyncTaskQueue extends Observable {
   };
 
   private queue: queueAsPromised<SyncTask>;
-  private _autoSyncEnabled = false;
+  private _autoSyncEnabled = true;
+  private _launchSyncEnabled = true;
+  private _installRestoreEnabled = false;
+  private _initialized = false;
 
   constructor() {
     super();
@@ -117,21 +120,68 @@ class SyncTaskQueue extends Observable {
     return this._autoSyncEnabled;
   }
 
-  setAutoSyncEnabled(enabled: boolean) {
+  get launchSyncEnabled(): boolean {
+    return this._launchSyncEnabled;
+  }
+
+  get installRestoreEnabled(): boolean {
+    return this._installRestoreEnabled;
+  }
+
+  get initialized(): boolean {
+    return this._initialized;
+  }
+
+  /** 使用服务端权威设置同步内存态，避免 UI/队列与后端配置脱节 (S08/S09)。 */
+  syncFromSettings(settings: {
+    cloud_save_auto_upload?: boolean;
+    cloud_save_sync_on_launch?: boolean;
+    cloud_save_auto_restore_on_install?: boolean;
+  }) {
+    if (typeof settings.cloud_save_auto_upload === "boolean") {
+      this._autoSyncEnabled = settings.cloud_save_auto_upload;
+    }
+    if (typeof settings.cloud_save_sync_on_launch === "boolean") {
+      this._launchSyncEnabled = settings.cloud_save_sync_on_launch;
+    }
+    if (typeof settings.cloud_save_auto_restore_on_install === "boolean") {
+      this._installRestoreEnabled = settings.cloud_save_auto_restore_on_install;
+    }
+    this._initialized = true;
+  }
+
+  async refreshFromServer(): Promise<void> {
+    try {
+      const { getSettings } = await import("./api");
+      const r = await getSettings();
+      if (r?.status === "success" && r.data) {
+        this.syncFromSettings(r.data);
+      }
+    } catch {
+      // keep previous cached values when server unreachable
+    }
+  }
+
+  async setAutoSyncEnabled(enabled: boolean): Promise<boolean> {
+    const prev = this._autoSyncEnabled;
     this._autoSyncEnabled = enabled;
-    // 持久化到 settings.json
-    import("./api").then(({ setSettings }) => {
-      setSettings({ cloud_save_auto_upload: enabled }).catch(() => {});
-    });
+    try {
+      const { setSettings } = await import("./api");
+      const r = await setSettings({ cloud_save_auto_upload: enabled });
+      if (r?.status !== "success") {
+        this._autoSyncEnabled = prev;
+        return false;
+      }
+      if (r.data) this.syncFromSettings(r.data);
+      return true;
+    } catch {
+      this._autoSyncEnabled = prev;
+      return false;
+    }
   }
 
   /**
-   * 添加云存档同步任务。
-   * @param fn     后端 callable（返回 ApiResponse<{status,...}>)
-   * @param appId   Steam AppID
-   * @param label  任务标签（用于日志）
-   * @param successToast  成功时的 toast 消息（空字符串则不弹）
-   * @param failToast     失败时的 toast 消息
+   * 添加云存档同步任务，区分成功、离线挂起队列与真实失败 (S11/S12/S13)。
    */
   async addTask(
     fn: (appId: number) => Promise<any>,
@@ -140,20 +190,36 @@ class SyncTaskQueue extends Observable {
     successToast = "",
     failToast = "",
   ) {
-    if (!this._autoSyncEnabled && label.includes("auto")) {
+    if (!this._autoSyncEnabled && label.includes("exit")) {
+      return;
+    }
+    if (!this._launchSyncEnabled && label.includes("launch")) {
       return;
     }
 
+    let lastStatus = "";
+    let lastMsg = "";
     this.queue
       .push({
         fn: async (id) => {
           try {
             const r = await fn(id);
-            if (r?.status === "success") {
-              return 0;
+            if (r?.status !== "success") {
+              lastMsg = r?.message || "";
+              return 1;
             }
-            return 1;
-          } catch {
+            const innerStatus = String(r?.data?.status || "");
+            lastStatus = innerStatus;
+            lastMsg = String(r?.data?.message || "");
+            if (innerStatus === "offline" || innerStatus === "timeout") {
+              return 2; // 离线已进待传/待重连队列
+            }
+            if (innerStatus === "error" || innerStatus === "auth_error" || innerStatus === "corrupt_manifest") {
+              return 1;
+            }
+            return 0;
+          } catch (e: any) {
+            lastMsg = e?.message || "";
             return -1;
           }
         },
@@ -163,10 +229,14 @@ class SyncTaskQueue extends Observable {
       .then((exitCode: number) => {
         if (exitCode === 0) {
           if (successToast) toast(successToast, 3000);
+        } else if (exitCode === 2) {
+          toast(lastMsg || "网络离线，云存档已加入重连待同步队列", 4000, () => {
+            this.emit(SyncTaskQueue.events.FAIL_TOAST_CLICK, { appId, label, status: lastStatus });
+          });
         } else {
-          if (failToast) {
-            toast(failToast, 5000, () => {
-              this.emit(SyncTaskQueue.events.FAIL_TOAST_CLICK, { appId, label });
+          if (failToast || lastMsg) {
+            toast(lastMsg || failToast, 5000, () => {
+              this.emit(SyncTaskQueue.events.FAIL_TOAST_CLICK, { appId, label, status: lastStatus });
             });
           }
         }

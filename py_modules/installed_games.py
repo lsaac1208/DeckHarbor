@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import shlex
+import shutil
+import time
 from typing import Optional
 
 _LOGGER = logging.getLogger("NewFreedeck")
@@ -71,10 +74,11 @@ def is_migrated() -> bool:
 
 
 def add_installed_game(game: dict):
-    """添加一个已安装游戏到 JSON（去重）。"""
+    """添加一个已安装游戏到 JSON（去重，并保留手工编辑/封面覆盖与托管标记 M2）。"""
     import datetime as _dt
     # 兼容前端渲染：预览页读 game.title，但下载写入的是 title_zh/title_en
     game = dict(game)
+    manual_edit = bool(game.pop("_manual_edit", False))
     if not game.get("title") and (game.get("title_zh") or game.get("title_en")):
         game["title"] = game.get("title_zh") or game.get("title_en") or ""
     games = load_installed_games()
@@ -82,8 +86,22 @@ def add_installed_game(game: dict):
     game["installed_at"] = _dt.datetime.now().isoformat()
     if game.get("game_id") in existing:
         old = games[existing[game["game_id"]]]
-        game["installed_at"] = old.get("installed_at") or game["installed_at"]
-        games[existing[game["game_id"]]] = {**old, **game}
+        merged = {**old, **game}
+        merged["installed_at"] = old.get("installed_at") or game["installed_at"]
+        overrides = set(old.get("manual_overrides") or []) | set(game.get("manual_overrides") or [])
+        if overrides:
+            merged["manual_overrides"] = sorted(overrides)
+        if not manual_edit:
+            if "title" in overrides and old.get("title"):
+                merged["title"] = old["title"]
+                if old.get("title_zh"):
+                    merged["title_zh"] = old["title_zh"]
+            if ("cover_url" in overrides or old.get("manual_cover")) and old.get("cover_url"):
+                merged["cover_url"] = old["cover_url"]
+                merged["manual_cover"] = True
+            if old.get("managed_files") is False and "managed_files" not in game:
+                merged["managed_files"] = False
+        games[existing[game["game_id"]]] = merged
     else:
         games.append(game)
     save_installed_games(games)
@@ -99,31 +117,397 @@ def remove_installed_game(game_id: str) -> bool:
     return True
 
 
-def validate_games(games: list[dict]) -> list[dict]:
-    """过滤掉 install_dir 不存在、为空目录、或已被手动删除的游戏。
+_REMOVABLE_MOUNT_PREFIXES = ("/run/media", "/media")
 
-    不修改 JSON 文件，仅过滤返回。
-    """
-    valid = []
-    for g in games:
-        install_dir = str(g.get("install_dir", ""))
-        if g.get("rom_path") and not os.path.isfile(str(g["rom_path"])):
-            valid.append(dict(g, available=False))
-            continue
-        # 目录不存在 → 保留记录并标注，可在库内修复或移除
+
+def _is_mountpoint(path: str) -> bool:
+    try:
+        return bool(path) and os.path.ismount(path)
+    except OSError:
+        return False
+
+
+def _detect_mount_root(path: str) -> str:
+    raw = str(path or "").strip().strip('"').strip("'")
+    if not raw or not os.path.isabs(raw):
+        return ""
+    norm = os.path.normpath(raw)
+    for prefix in _REMOVABLE_MOUNT_PREFIXES:
+        if norm == prefix or norm.startswith(prefix + "/"):
+            parts = norm[len(prefix) + 1:].split("/")
+            if prefix == "/run/media" and len(parts) >= 2:
+                two = os.path.join(prefix, parts[0], parts[1])
+                one = os.path.join(prefix, parts[0])
+                # SteamOS udev uses /run/media/<dev>; udisks2 uses /run/media/<user>/<label>
+                if _is_mountpoint(one) and not _is_mountpoint(two):
+                    return one
+                if parts[0].startswith(("mmcblk", "nvme", "sd", "vd")):
+                    return one
+                return two
+            if parts and parts[0]:
+                return os.path.join(prefix, parts[0])
+            return prefix
+    return ""
+
+
+def _storage_mount_offline(game: dict) -> tuple[bool, str]:
+    mount_root = str(game.get("mount_root") or "").strip()
+    candidates = [
+        str(game.get("rom_path") or "").strip(),
+        _clean_exe_token(str(game.get("steam_exe") or "")),
+        str(game.get("install_dir") or "").strip(),
+    ]
+    roots: list[str] = []
+    if mount_root:
+        roots.append(os.path.normpath(mount_root))
+    for item in candidates:
+        detected = _detect_mount_root(item)
+        if detected and detected not in roots:
+            roots.append(detected)
+    for root in roots:
+        if not os.path.isdir(root):
+            return True, f"外置存储未挂载: {root}"
+        if root.startswith(_REMOVABLE_MOUNT_PREFIXES) and not _is_mountpoint(root):
+            try:
+                with os.scandir(root) as entries:
+                    has_entries = any(entries)
+            except OSError:
+                has_entries = False
+            if not has_entries:
+                return True, f"外置存储未挂载: {root}"
+    return False, ""
+
+
+def _clean_exe_token(raw_exe: str) -> str:
+    raw = str(raw_exe or "").strip()
+    if not raw:
+        return ""
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+        raw = raw[1:-1].strip()
+    elif os.path.isabs(raw) or raw.startswith("~"):
+        # steam_exe 在 installed_games.json 中常为含空格未加引号的绝对路径，不可按空格截断
+        return os.path.expanduser(raw)
+    else:
+        try:
+            parts = shlex.split(raw)
+            if parts:
+                raw = parts[0]
+        except ValueError:
+            raw = raw.strip('"').strip("'").strip()
+    return os.path.expanduser(raw) if raw else ""
+
+
+def _exe_exists(clean_exe: str) -> bool:
+    if not clean_exe:
+        return False
+    if os.path.isabs(clean_exe):
+        if os.path.isfile(clean_exe):
+            return True
+        if os.uname().sysname == "Darwin" and clean_exe.endswith(".app") and os.path.isdir(clean_exe):
+            return True
+        return False
+    return shutil.which(clean_exe) is not None
+
+
+def _compute_dir_size_bytes(path: str) -> int:
+    if not path or os.path.islink(path) or not os.path.isdir(path):
+        return 0
+    total = 0
+    for root, _, names in os.walk(path):
+        for name in names:
+            fp = os.path.join(root, name)
+            try:
+                st = os.lstat(fp)
+            except OSError:
+                continue
+            if os.path.stat.S_ISREG(st.st_mode):
+                total += int(st.st_size)
+    return total
+
+
+def evaluate_game_availability(
+    game: dict,
+    *,
+    emulator_info: dict | None = None,
+) -> dict:
+    """统一评估已安装游戏或模拟器 ROM 的真实可用状态 (L09)。"""
+    offline, offline_reason = _storage_mount_offline(game)
+    if offline:
+        return {
+            "available": False,
+            "availability_status": "offline",
+            "availability_reason": offline_reason,
+            "can_relocate": False,
+        }
+
+    install_dir = str(game.get("install_dir") or "").strip()
+    rom_path = str(game.get("rom_path") or "").strip()
+    steam_exe = str(game.get("steam_exe") or "").strip()
+    game_type = str(game.get("game_type") or "").strip().lower()
+    game_id = str(game.get("game_id") or "").strip()
+    clean_exe = _clean_exe_token(steam_exe)
+
+    is_emu_tool = game_id.endswith("_emulator") or game_type in ("emulator_tool", "emulator")
+    is_rom = (not is_emu_tool) and (bool(rom_path) or game_type == "emulator_rom")
+    platform = str(game.get("platform") or "").strip().lower()
+
+    if is_emu_tool:
+        if clean_exe and not _exe_exists(clean_exe):
+            return {
+                "available": False,
+                "availability_status": "missing_exe",
+                "availability_reason": f"模拟器主程序缺失: {os.path.basename(clean_exe)}",
+                "can_relocate": True,
+            }
         if not install_dir or not os.path.isdir(install_dir):
-            valid.append(dict(g, available=False))
-            continue
-        # Preserve disconnected/empty storage records so users can repair or remove them.
+            return {
+                "available": False,
+                "availability_status": "missing_dir",
+                "availability_reason": f"模拟器目录不存在{': ' + install_dir if install_dir else ''}",
+                "can_relocate": True,
+            }
         try:
             with os.scandir(install_dir) as entries:
                 if not any(entries):
-                    valid.append(dict(g, available=False))
-                    continue
+                    return {
+                        "available": False,
+                        "availability_status": "missing_dir",
+                        "availability_reason": "模拟器目录为空",
+                        "can_relocate": True,
+                    }
         except OSError:
-            valid.append(dict(g, available=False))
-            continue
-        valid.append(dict(g, available=True))
+            return {
+                "available": False,
+                "availability_status": "missing_dir",
+                "availability_reason": "无法读取模拟器目录",
+                "can_relocate": True,
+            }
+        return {
+            "available": True,
+            "availability_status": "available",
+            "availability_reason": "",
+            "can_relocate": False,
+        }
+
+    if is_rom:
+        if rom_path:
+            rom_ok = os.path.isfile(rom_path)
+            if not rom_ok and platform == "ps3" and install_dir and os.path.isdir(install_dir):
+                # 兼容 PS3 ISO 已就地解包为 PS3_GAME/USRDIR/EBOOT.BIN 的既有记录
+                direct_eboot = os.path.join(install_dir, "PS3_GAME", "USRDIR", "EBOOT.BIN")
+                if os.path.isfile(direct_eboot):
+                    rom_ok = True
+                else:
+                    try:
+                        with os.scandir(install_dir) as entries:
+                            for entry in entries:
+                                if entry.is_dir(follow_symlinks=False):
+                                    nested = os.path.join(entry.path, "PS3_GAME", "USRDIR", "EBOOT.BIN")
+                                    if os.path.isfile(nested):
+                                        rom_ok = True
+                                        break
+                    except OSError:
+                        pass
+            if not rom_ok:
+                name = os.path.basename(rom_path)
+                return {
+                    "available": False,
+                    "availability_status": "missing_rom",
+                    "availability_reason": f"ROM 文件不存在{': ' + name if name else ''}",
+                    "can_relocate": True,
+                }
+        else:
+            # 早期 pre-0.5.3 记录仅存 install_dir，未落盘 rom_path
+            if not install_dir or not os.path.isdir(install_dir):
+                return {
+                    "available": False,
+                    "availability_status": "missing_dir",
+                    "availability_reason": f"游戏目录不存在{': ' + install_dir if install_dir else ''}",
+                    "can_relocate": True,
+                }
+            try:
+                with os.scandir(install_dir) as entries:
+                    if not any(entries):
+                        return {
+                            "available": False,
+                            "availability_status": "missing_dir",
+                            "availability_reason": "游戏目录为空",
+                            "can_relocate": True,
+                        }
+            except OSError:
+                return {
+                    "available": False,
+                    "availability_status": "missing_dir",
+                    "availability_reason": "无法读取游戏目录",
+                    "can_relocate": True,
+                }
+        if emulator_info is not None:
+            emu_exe = _clean_exe_token(str(emulator_info.get("executable") or ""))
+            if emulator_info.get("installed") is False:
+                if not clean_exe or not _exe_exists(clean_exe) or os.path.basename(clean_exe).lower() == "flatpak":
+                    return {
+                        "available": False,
+                        "availability_status": "missing_emulator",
+                        "availability_reason": "关联模拟器缺失或未安装",
+                        "can_relocate": False,
+                    }
+            elif clean_exe and not _exe_exists(clean_exe):
+                return {
+                    "available": False,
+                    "availability_status": "emulator_mismatch",
+                    "availability_reason": f"模拟器位置已改变或启动文件失效: {os.path.basename(clean_exe)}",
+                    "can_relocate": True,
+                }
+            elif clean_exe and emu_exe and _normalize_shortcut_path(clean_exe) != _normalize_shortcut_path(emu_exe):
+                return {
+                    "available": False,
+                    "availability_status": "emulator_mismatch",
+                    "availability_reason": "模拟器位置已改变，请在模拟器中心或库内重新关联",
+                    "can_relocate": True,
+                }
+        elif clean_exe and not _exe_exists(clean_exe):
+            return {
+                "available": False,
+                "availability_status": "missing_exe",
+                "availability_reason": f"模拟器启动文件缺失: {os.path.basename(clean_exe)}",
+                "can_relocate": True,
+            }
+        if install_dir and not os.path.isdir(install_dir):
+            return {
+                "available": False,
+                "availability_status": "missing_dir",
+                "availability_reason": f"游戏目录不存在: {install_dir}",
+                "can_relocate": True,
+            }
+        return {
+            "available": True,
+            "availability_status": "available",
+            "availability_reason": "",
+            "can_relocate": False,
+        }
+
+    # PC / Standalone game
+    if not install_dir or not os.path.isdir(install_dir):
+        return {
+            "available": False,
+            "availability_status": "missing_dir",
+            "availability_reason": f"安装目录不存在{': ' + install_dir if install_dir else ''}",
+            "can_relocate": True,
+        }
+    try:
+        with os.scandir(install_dir) as entries:
+            if not any(entries):
+                return {
+                    "available": False,
+                    "availability_status": "missing_dir",
+                    "availability_reason": "安装目录为空",
+                    "can_relocate": True,
+                }
+    except OSError:
+        return {
+            "available": False,
+            "availability_status": "missing_dir",
+            "availability_reason": "无法读取安装目录",
+            "can_relocate": True,
+        }
+    if clean_exe and not _exe_exists(clean_exe):
+        return {
+            "available": False,
+            "availability_status": "missing_exe",
+            "availability_reason": f"主可执行文件不存在: {os.path.basename(clean_exe)}",
+            "can_relocate": True,
+        }
+    return {
+        "available": True,
+        "availability_status": "available",
+        "availability_reason": "",
+        "can_relocate": False,
+    }
+
+
+def relocate_installed_game(game_id: str, new_path: str) -> dict:
+    """重新定位已移动或丢失主文件/ROM 的游戏并同步更新 Steam 快捷方式 (L09)。"""
+    gid = str(game_id or "").strip()
+    raw_target = str(new_path or "").strip()
+    if not gid or not raw_target:
+        return {"ok": False, "error": "请提供 game_id 和新的有效文件路径"}
+    target = os.path.realpath(os.path.expanduser(raw_target))
+    if not os.path.isabs(target) or not os.path.isfile(target):
+        return {"ok": False, "error": f"目标文件不存在: {raw_target}"}
+
+    games = load_installed_games()
+    idx = next((i for i, g in enumerate(games) if str(g.get("game_id") or "") == gid), -1)
+    if idx < 0:
+        return {"ok": False, "error": "游戏记录不存在"}
+
+    record = dict(games[idx])
+    is_rom = bool(record.get("rom_path")) or str(record.get("game_type") or "").lower() == "emulator_rom"
+    parent_dir = os.path.dirname(target)
+    if is_rom:
+        record["rom_path"] = target
+        record["install_dir"] = parent_dir
+        try:
+            record["install_size_bytes"] = int(os.stat(target).st_size)
+        except OSError:
+            pass
+    else:
+        record["steam_exe"] = target
+        record["start_dir"] = parent_dir
+        old_dir = str(record.get("install_dir") or "").strip()
+        try:
+            inside_old = bool(old_dir and os.path.isdir(old_dir) and os.path.commonpath([os.path.realpath(old_dir), target]) == os.path.realpath(old_dir))
+        except ValueError:
+            inside_old = False
+        if not inside_old or not old_dir or not os.path.isdir(old_dir):
+            record["install_dir"] = parent_dir
+        record["install_size_bytes"] = _compute_dir_size_bytes(record["install_dir"])
+    detected_mount = _detect_mount_root(target)
+    if detected_mount:
+        record["mount_root"] = detected_mount
+    elif "mount_root" in record:
+        record.pop("mount_root", None)
+
+    availability = evaluate_game_availability(record)
+    record.update(availability)
+    games[idx] = record
+    save_installed_games(games)
+
+    appid = _normalize_runtime_appid(record.get("steam_appid", 0))
+    if appid and not is_rom:
+        try:
+            from vdf import binary_load
+            from steam_shortcuts import find_active_steam_user_dir, write_shortcuts
+
+            user_info = find_active_steam_user_dir(strict=False)
+            user_dir = str(user_info.get("user_dir") or "")
+            sc_path = os.path.join(user_dir, "config", "shortcuts.vdf") if user_dir else ""
+            if sc_path and os.path.isfile(sc_path):
+                with open(sc_path, "rb") as fh:
+                    vdf_data = binary_load(fh, raise_on_remaining=True)
+                for _k, sc in (vdf_data.get("shortcuts") or {}).items():
+                    if isinstance(sc, dict) and _normalize_runtime_appid(sc.get("appid", 0)) == appid:
+                        sc["Exe"] = f'"{target}"'
+                        sc["StartDir"] = f'"{record.get("start_dir") or parent_dir}"'
+                        write_shortcuts(sc_path, vdf_data)
+                        break
+        except Exception as exc:
+            _LOGGER.warning("relocate shortcut sync failed for %s: %s", gid, exc)
+
+    return {"ok": True, "game": record}
+
+
+def validate_games(games: list[dict], *, emulator_infos: dict[str, dict] | None = None) -> list[dict]:
+    """统一校验已安装游戏的目录、主程序、ROM、模拟器及挂载可用状态，仅标注不删记录。"""
+    valid = []
+    for g in games:
+        platform = str(g.get("platform") or "").strip().lower()
+        emu_info = emulator_infos.get(platform) if isinstance(emulator_infos, dict) and platform else None
+        status = evaluate_game_availability(g, emulator_info=emu_info)
+        entry = dict(g)
+        entry.update(status)
+        if not entry.get("download_bytes") and entry.get("size_bytes"):
+            entry["download_bytes"] = int(entry.get("size_bytes", 0) or 0)
+        valid.append(entry)
     return valid
 
 
@@ -321,35 +705,325 @@ def ensure_platform_field(games: list[dict]) -> list[dict]:
     return games
 
 
-def _repair_missing_appids(games: list[dict]) -> list[dict]:
-    """对于 steam_appid=0 的游戏，从 shortcuts.vdf 反查真实 appid。
+def _normalize_shortcut_path(path: str) -> str:
+    raw = str(path or "").strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+        raw = raw[1:-1].strip()
+    raw = raw.strip('"').strip("'").strip()
+    if not raw:
+        return ""
+    return os.path.normpath(os.path.expanduser(raw))
 
-    匹配策略：按 install_dir 匹配 shortcuts.vdf 中 Exe 所在目录。
+
+def _normalize_launch_options(opts: str) -> str:
+    return " ".join(str(opts or "").strip().split())
+
+
+def _normalize_runtime_appid(raw_appid) -> int:
+    try:
+        val = int(raw_appid or 0)
+    except (TypeError, ValueError):
+        return 0
+    if not val:
+        return 0
+    return (val & 0xFFFFFFFF) | 0x80000000
+
+
+def _extract_rom_tokens(launch_options: str) -> list[str]:
+    text = str(launch_options or "").strip()
+    if not text:
+        return []
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        tokens = text.split()
+    out: list[str] = []
+    for tok in tokens:
+        cleaned = tok.strip()
+        if not cleaned:
+            continue
+        if "=" in cleaned and not cleaned.startswith(("/", "~")):
+            continue
+        if cleaned.startswith(("/", "~")):
+            out.append(_normalize_shortcut_path(cleaned))
+    return out
+
+
+def _shortcut_rom_key(shortcut: dict, target_rom: str = "") -> str:
+    direct = _normalize_shortcut_path(shortcut.get("rom_path", ""))
+    if direct:
+        return direct
+    tokens = _extract_rom_tokens(shortcut.get("LaunchOptions", ""))
+    if target_rom and target_rom in tokens:
+        return target_rom
+    return tokens[-1] if tokens else ""
+
+
+def resolve_shortcut_duplicates(
+    shortcuts_path: str,
+    exe_path: str,
+    desired_title: str = "",
+    *,
+    launch_options: str = "",
+    game_id: str = "",
+    rom_path: str = "",
+    managed_appid: int = 0,
+    owned_appids: set[int] | None = None,
+) -> dict | None:
+    """仅合并插件归属且 (Exe, LaunchOptions, StartDir, rom_path) 完全一致的重复快捷方式。"""
+    if not shortcuts_path or not os.path.exists(shortcuts_path):
+        return None
+
+    norm_exe = _normalize_shortcut_path(exe_path)
+    if not norm_exe:
+        return None
+
+    from vdf import binary_load
+    from steam_shortcuts import write_shortcuts
+
+    last_error = None
+    data = None
+    for attempt in range(3):
+        try:
+            with open(shortcuts_path, "rb") as fh:
+                data = binary_load(fh, raise_on_remaining=True)
+            break
+        except Exception as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(0.1)
+    if data is None:
+        raise last_error or RuntimeError("read shortcuts.vdf failed")
+
+    shortcuts = data.get("shortcuts", {})
+    if not isinstance(shortcuts, dict):
+        return None
+
+    norm_target_opts = _normalize_launch_options(launch_options)
+    norm_target_rom = _normalize_shortcut_path(rom_path)
+    expected_start_dir = _normalize_shortcut_path(os.path.dirname(norm_exe))
+    exe_basename = os.path.basename(norm_exe).lower()
+    exe_stem = os.path.splitext(exe_basename)[0]
+    desired_title_clean = str(desired_title or "").strip()
+    desired_title_lower = desired_title_clean.lower()
+
+    norm_managed = _normalize_runtime_appid(managed_appid)
+    has_explicit_ownership = (owned_appids is not None) or bool(norm_managed)
+    plugin_appids: set[int] = set()
+    if norm_managed:
+        plugin_appids.add(norm_managed)
+    if owned_appids is not None:
+        for aid in owned_appids:
+            naid = _normalize_runtime_appid(aid)
+            if naid:
+                plugin_appids.add(naid)
+    elif not has_explicit_ownership:
+        for g in load_installed_games():
+            if game_id and str(g.get("game_id", "")) != str(game_id):
+                continue
+            naid = _normalize_runtime_appid(g.get("steam_appid", 0))
+            if naid:
+                plugin_appids.add(naid)
+
+    exe_entries: list[dict] = []
+    for key, shortcut in shortcuts.items():
+        if not isinstance(shortcut, dict):
+            continue
+        if _normalize_shortcut_path(shortcut.get("Exe", "")) != norm_exe:
+            continue
+        sc_appid = _normalize_runtime_appid(shortcut.get("appid", 0))
+        sc_name = str(shortcut.get("AppName", "") or "").strip()
+        sc_opts = _normalize_launch_options(shortcut.get("LaunchOptions", ""))
+        sc_start = _normalize_shortcut_path(shortcut.get("StartDir", ""))
+        sc_rom = _shortcut_rom_key(shortcut, norm_target_rom)
+
+        if has_explicit_ownership:
+            is_owned = sc_appid in plugin_appids
+        elif plugin_appids:
+            is_owned = sc_appid in plugin_appids
+        else:
+            is_owned = sc_name.lower() in {desired_title_lower, exe_basename, exe_stem, ""}
+
+        exe_entries.append({
+            "index": str(key),
+            "shortcut": shortcut,
+            "appid": sc_appid,
+            "app_name": sc_name,
+            "launch_options": sc_opts,
+            "start_dir": sc_start,
+            "rom_key": sc_rom,
+            "owned": is_owned,
+        })
+
+    if not exe_entries:
+        return None
+
+    # 筛选与目标 (launch_options, rom_path) 匹配且归属插件的条目
+    target_owned: list[dict] = []
+    preserved_variants: list[dict] = []
+
+    for entry in exe_entries:
+        reason = ""
+        if not entry["owned"]:
+            reason = "non_plugin_shortcut"
+        elif norm_target_rom and entry["rom_key"] != norm_target_rom:
+            reason = "different_rom_path"
+        elif (launch_options or not norm_target_rom) and entry["launch_options"] != norm_target_opts:
+            reason = "different_launch_options"
+        elif norm_target_rom and launch_options and entry["launch_options"] != norm_target_opts:
+            reason = "different_launch_options"
+
+        if reason:
+            preserved_variants.append({
+                "appid": entry["appid"],
+                "app_name": entry["app_name"],
+                "launch_options": entry["launch_options"],
+                "start_dir": entry["start_dir"],
+                "reason": reason,
+            })
+        else:
+            target_owned.append(entry)
+
+    if not target_owned:
+        return {
+            "appid": 0,
+            "app_name": "",
+            "duplicates_removed": 0,
+            "preserved_variants": preserved_variants,
+        }
+
+    # 按完整 (normalized_exe, normalized_launch_options, normalized_start_dir, rom_key) 分组
+    groups: dict[tuple[str, str, str, str], list[dict]] = {}
+    for entry in target_owned:
+        gkey = (norm_exe, entry["launch_options"], entry["start_dir"], entry["rom_key"])
+        groups.setdefault(gkey, []).append(entry)
+
+    def _entry_score(item: dict) -> tuple[int, int]:
+        score = 0
+        if norm_managed and item["appid"] == norm_managed:
+            score += 100
+        name_lower = item["app_name"].lower()
+        if desired_title_lower and name_lower == desired_title_lower:
+            score += 50
+        if item["app_name"] and name_lower not in {exe_basename, exe_stem}:
+            score += 20
+        if item["start_dir"] == expected_start_dir:
+            score += 10
+        idx_val = int(item["index"]) if item["index"].isdigit() else 10**9
+        return (-score, idx_val)
+
+    # 选出主分组；其他 StartDir 不同的分组作为变体完整保留，不跨 StartDir 合并
+    best_group_key = None
+    best_group_pref = None
+    for gkey, members in groups.items():
+        members.sort(key=_entry_score)
+        cand = members[0]
+        if best_group_pref is None or _entry_score(cand) < _entry_score(best_group_pref):
+            best_group_pref = cand
+            best_group_key = gkey
+
+    for gkey, members in groups.items():
+        if gkey == best_group_key:
+            continue
+        for member in members:
+            preserved_variants.append({
+                "appid": member["appid"],
+                "app_name": member["app_name"],
+                "launch_options": member["launch_options"],
+                "start_dir": member["start_dir"],
+                "reason": "different_start_dir",
+            })
+
+    primary_members = groups[best_group_key]
+    preferred = primary_members[0]
+    preferred_shortcut = preferred["shortcut"]
+    changed = False
+
+    manual_title_locked = False
+    if game_id:
+        for _g in load_installed_games():
+            if str(_g.get("game_id", "")) == str(game_id) and "title" in (_g.get("manual_overrides") or ()):
+                manual_title_locked = True
+                break
+
+    if not manual_title_locked and desired_title_clean and preferred["app_name"] != desired_title_clean:
+        preferred_shortcut["AppName"] = desired_title_clean
+        preferred["app_name"] = desired_title_clean
+        changed = True
+
+    remove_indices = {m["index"] for m in primary_members[1:]}
+    removed = 0
+    if remove_indices:
+        new_shortcuts = {}
+        next_index = 0
+        for key, shortcut in shortcuts.items():
+            if str(key) in remove_indices:
+                removed += 1
+                continue
+            new_shortcuts[str(next_index)] = shortcut
+            next_index += 1
+        data["shortcuts"] = new_shortcuts
+        changed = True
+
+    if changed:
+        write_shortcuts(shortcuts_path, data)
+
+    return {
+        "appid": preferred["appid"],
+        "app_name": preferred["app_name"],
+        "duplicates_removed": removed,
+        "preserved_variants": preserved_variants,
+    }
+
+
+def _repair_missing_appids(games: list[dict]) -> list[dict]:
+    """对于 steam_appid=0 的游戏，从活跃账号 shortcuts.vdf 精确反查真实 appid。
+
+    安全约束：
+      - 严格使用 find_active_steam_user_dir(strict=True)，多账号歧义或缺失时直接跳过写入；
+      - 结合完整 steam_exe / rom_path / launch_options 精确匹配；
+      - 多候选命中时记录 shortcut_candidates，不猜测写入 steam_appid。
     """
-    needs_repair = [g for g in games if int(g.get("steam_appid", 0) or 0) == 0 and g.get("install_dir")]
+    needs_repair = [
+        g for g in games
+        if int(g.get("steam_appid", 0) or 0) == 0
+        and not g.get("shortcut_link_skipped")
+        and (g.get("install_dir") or g.get("steam_exe") or g.get("rom_path"))
+    ]
     if not needs_repair:
         return games
 
-    # 直接读取 shortcuts.vdf（与 main.py _load_steam_shortcuts 逻辑一致）
+    try:
+        from steam_shortcuts import find_active_steam_user_dir
+
+        user_info = find_active_steam_user_dir(strict=True)
+    except Exception:
+        _LOGGER.warning("_repair_missing_appids: failed to locate active Steam user dir")
+        return games
+
+    if user_info.get("ambiguous") or not user_info.get("user_dir"):
+        _LOGGER.warning(
+            "_repair_missing_appids: skip repair (ambiguous=%s, reason=%s)",
+            user_info.get("ambiguous"),
+            user_info.get("reason"),
+        )
+        return games
+
+    shortcuts_path = os.path.join(user_info["user_dir"], "config", "shortcuts.vdf")
+    if not os.path.isfile(shortcuts_path):
+        return games
+
     shortcuts: list[dict] = []
     try:
-        home = os.path.expanduser("~")
-        steam_root = os.path.join(home, ".local", "share", "Steam")
-        # 查找 userdata 目录
-        userdata_base = os.path.join(steam_root, "userdata")
-        if os.path.isdir(userdata_base):
-            for uid in os.listdir(userdata_base):
-                sp = os.path.join(userdata_base, str(uid), "config", "shortcuts.vdf")
-                if os.path.isfile(sp):
-                    from vdf import binary_load
-                    with open(sp, "rb") as f:
-                        data = binary_load(f)
-                    for _key, entry in data.get("shortcuts", {}).items():
-                        if isinstance(entry, dict):
-                            raw = int(entry.get("appid", 0) or 0)
-                            entry["_appid"] = raw
-                            shortcuts.append(entry)
-                    break  # 只取第一个有效的 userdata
+        from vdf import binary_load
+
+        with open(shortcuts_path, "rb") as f:
+            data = binary_load(f)
+        for _key, entry in data.get("shortcuts", {}).items():
+            if isinstance(entry, dict):
+                raw = int(entry.get("appid", 0) or 0)
+                entry["_appid"] = raw
+                shortcuts.append(entry)
     except Exception:
         _LOGGER.warning("_repair_missing_appids: cannot load shortcuts.vdf")
         return games
@@ -359,26 +1033,191 @@ def _repair_missing_appids(games: list[dict]) -> list[dict]:
 
     repaired = 0
     for g in needs_repair:
-        install_dir = str(g.get("install_dir", "")).rstrip("/")
-        if not install_dir:
-            continue
+        g_exe = _normalize_shortcut_path(g.get("steam_exe", ""))
+        g_rom = _normalize_shortcut_path(g.get("rom_path", ""))
+        g_opts = _normalize_launch_options(g.get("launch_options", ""))
+        g_dir = _normalize_shortcut_path(g.get("install_dir", ""))
+
+        candidates: list[dict] = []
         for sc in shortcuts:
-            sc_exe = str(sc.get("Exe", ""))
-            sc_dir = os.path.dirname(sc_exe).rstrip("/") if sc_exe else ""
-            if sc_dir and sc_dir == install_dir:
-                raw_appid = int(sc.get("_appid", 0) or 0)
-                if raw_appid:
-                    appid = (raw_appid & 0xffffffff) | 0x80000000
-                    g["steam_appid"] = appid
-                    repaired += 1
-                    _LOGGER.info("_repair_missing_appids: fixed %s → appid=%d", g.get("title", ""), appid)
-                break
+            appid = _normalize_runtime_appid(sc.get("_appid", 0))
+            if not appid:
+                continue
+            sc_exe = _normalize_shortcut_path(sc.get("Exe", ""))
+            sc_opts = _normalize_launch_options(sc.get("LaunchOptions", ""))
+            sc_start = _normalize_shortcut_path(sc.get("StartDir", ""))
+            sc_dir = _normalize_shortcut_path(os.path.dirname(sc_exe)) if sc_exe else ""
+            sc_rom_tokens = _extract_rom_tokens(sc.get("LaunchOptions", ""))
+
+            if g_exe:
+                if sc_exe != g_exe:
+                    continue
+            else:
+                if not g_dir or sc_dir != g_dir:
+                    continue
+
+            if g_rom:
+                rom_matched = (g_rom in sc_rom_tokens) or (sc_exe == g_rom) or (g_rom in sc_opts)
+                if not rom_matched:
+                    continue
+
+            if g_opts:
+                if sc_opts != g_opts:
+                    continue
+
+            candidates.append({
+                "appid": appid,
+                "app_name": str(sc.get("AppName", "") or "").strip(),
+                "exe": sc_exe,
+                "launch_options": sc_opts,
+                "start_dir": sc_start,
+            })
+
+        if len(candidates) == 1:
+            appid = candidates[0]["appid"]
+            g["steam_appid"] = appid
+            g.pop("shortcut_candidates", None)
+            repaired += 1
+            _LOGGER.info("_repair_missing_appids: fixed %s → appid=%d", g.get("title", ""), appid)
+        elif len(candidates) > 1:
+            g["shortcut_candidates"] = candidates
+            _LOGGER.info(
+                "_repair_missing_appids: multiple shortcut candidates (%d) for %s, skipping auto-bind",
+                len(candidates),
+                g.get("title", ""),
+            )
 
     if repaired > 0:
         save_installed_games(games)
         _LOGGER.info("_repair_missing_appids: repaired %d games", repaired)
 
     return games
+
+
+def plan_game_removal(
+    game_id: str,
+    *,
+    mode: str = "forget_only",
+    protected_dirs: list[str] | None = None,
+) -> dict:
+    """区分仅忘记录、忘记录+删快捷方式、卸载文件三种移除模式并返回安全计划。"""
+    valid_modes = {"forget_only", "forget_with_shortcut", "uninstall_files"}
+    if mode not in valid_modes:
+        raise ValueError(f"不支持的移除模式: {mode!r}")
+
+    gid = str(game_id or "").strip()
+    games = load_installed_games()
+    target = next((g for g in games if str(g.get("game_id", "")) == gid), None)
+    if not target:
+        return {
+            "ok": False,
+            "found": False,
+            "game_id": gid,
+            "title": "",
+            "mode": mode,
+            "remove_record": False,
+            "remove_shortcut": False,
+            "delete_files": False,
+            "target_dir": "",
+            "steam_appid": 0,
+            "managed_files": False,
+            "rom_path": "",
+            "blocked_reason": "game_not_found",
+            "warnings": [],
+        }
+
+    steam_appid = _normalize_runtime_appid(target.get("steam_appid", 0))
+    install_dir = str(target.get("install_dir", "") or "")
+    managed_files = target.get("managed_files") is not False
+    rom_path = str(target.get("rom_path", "") or "")
+    title = str(target.get("title", "") or "")
+    warnings: list[str] = []
+
+    if mode == "forget_only":
+        return {
+            "ok": True,
+            "found": True,
+            "game_id": gid,
+            "title": title,
+            "mode": mode,
+            "remove_record": True,
+            "remove_shortcut": False,
+            "delete_files": False,
+            "target_dir": "",
+            "steam_appid": steam_appid,
+            "managed_files": managed_files,
+            "rom_path": rom_path,
+            "blocked_reason": "",
+            "warnings": warnings,
+        }
+
+    if mode == "forget_with_shortcut":
+        if not steam_appid:
+            warnings.append("no_steam_appid")
+        return {
+            "ok": True,
+            "found": True,
+            "game_id": gid,
+            "title": title,
+            "mode": mode,
+            "remove_record": True,
+            "remove_shortcut": bool(steam_appid),
+            "delete_files": False,
+            "target_dir": "",
+            "steam_appid": steam_appid,
+            "managed_files": managed_files,
+            "rom_path": rom_path,
+            "blocked_reason": "",
+            "warnings": warnings,
+        }
+
+    # mode == "uninstall_files"
+    blocked_reason = ""
+    if not managed_files:
+        blocked_reason = "unmanaged_local_files"
+    elif not install_dir or not os.path.isabs(install_dir) or os.path.islink(install_dir):
+        blocked_reason = "invalid_install_dir"
+    else:
+        home = os.environ.get("DECKY_USER_HOME", os.path.expanduser("~"))
+        root = os.path.realpath(install_dir)
+        protected = [
+            "/",
+            "/home",
+            home,
+            os.path.join(home, "FreedeckGames"),
+            os.path.join(home, "FreedeckGames", "freedeckInstall"),
+            os.path.join(home, "FreedeckGames", "Emulators"),
+        ] + (protected_dirs or [])
+        if any(os.path.commonpath([root, os.path.realpath(p)]) == root for p in protected if p):
+            blocked_reason = "protected_directory"
+        else:
+            for game in games:
+                other = game.get("install_dir")
+                if game is not target and other:
+                    other_real = os.path.realpath(str(other))
+                    if os.path.commonpath([root, other_real]) in (root, other_real):
+                        blocked_reason = "shared_install_dir"
+                        break
+
+    ok = not blocked_reason
+    if ok and not steam_appid:
+        warnings.append("no_steam_appid")
+    return {
+        "ok": ok,
+        "found": True,
+        "game_id": gid,
+        "title": title,
+        "mode": mode,
+        "remove_record": ok,
+        "remove_shortcut": bool(steam_appid) if ok else False,
+        "delete_files": ok,
+        "target_dir": install_dir if ok else "",
+        "steam_appid": steam_appid,
+        "managed_files": managed_files,
+        "rom_path": rom_path,
+        "blocked_reason": blocked_reason,
+        "warnings": warnings,
+    }
 
 
 async def handle_list_installed_games(
@@ -408,7 +1247,25 @@ async def handle_list_installed_games(
     games = ensure_platform_field(games)
 
     # 过滤无效目录（已被手动删除的）
-    games = validate_games(games)
+    emulator_infos: dict[str, dict] = {}
+    emu_mgr_fn = getattr(plugin_instance, "_emulator_manager", None)
+    if callable(emu_mgr_fn):
+        try:
+            mgr = emu_mgr_fn()
+            needed_platforms = {
+                str(g.get("platform") or "").strip().lower()
+                for g in games
+                if g.get("rom_path") or str(g.get("game_type") or "").lower() == "emulator_rom"
+            } - {"", "pc"}
+            for plat in needed_platforms:
+                try:
+                    exe = mgr.executable(plat)
+                    emulator_infos[plat] = {"platform": plat, "installed": bool(exe), "executable": exe or ""}
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    games = validate_games(games, emulator_infos=emulator_infos or None)
 
     # 修复 steam_appid=0 的游戏（从 shortcuts.vdf 反查真实 appid）
     games = _repair_missing_appids(games)
@@ -460,3 +1317,246 @@ async def handle_uninstall_game(
 
     remove_installed_game(game_id)
     return {"status": "success", "data": {"ok": True}}
+
+
+def normalize_lsfg_launch_options(
+    current_opts: str,
+    *,
+    lsfg_enabled: bool,
+    has_lsfg: bool,
+    platform: str = "pc",
+) -> str:
+    """统一组装 LSFG 启动参数：关闭时不改动原参数；启用时不重复包装 ~/lsfg 或 %command% (L08)。"""
+    raw = str(current_opts or "").strip()
+    if not lsfg_enabled or not has_lsfg:
+        return raw
+    from crt_filter import lsfg_launch_prefix
+    prefix = str(lsfg_launch_prefix(platform) or "~/lsfg %command%").strip()
+    prefix_head = prefix.replace("%command%", "").strip() or "~/lsfg"
+
+    # 若已含 lsfg 或对应命令前缀，只确保至多保留一个 %command%
+    if "lsfg" in raw.lower():
+        if "%command%" in raw:
+            parts = raw.split("%command%")
+            cleaned_tail = " ".join(p.strip() for p in parts[1:] if p.strip())
+            return f"{parts[0].strip()} %command%" + (f" {cleaned_tail}" if cleaned_tail else "")
+        return raw
+
+    if "%command%" in raw:
+        if raw.lower().startswith("%command%"):
+            return f"{prefix_head} {raw}".strip()
+        return raw.replace("%command%", f"{prefix_head} %command%", 1).strip()
+
+    return f"{prefix} {raw}".strip() if raw else prefix
+
+
+def reconcile_shortcut_import(
+    shortcuts_path: str,
+    *,
+    exe_path: str,
+    start_dir: str = "",
+    launch_options: str = "",
+    rom_path: str = "",
+    game_id: str = "",
+    desired_title: str = "",
+    pre_existing_appids: list[int] | set[int] | None = None,
+    assigned_appid: int = 0,
+) -> dict:
+    """对照创建意图与现存 shortcuts.vdf，严格匹配当前账号下的唯一入口 (B6/L04/L05/L06)。"""
+    if not shortcuts_path or not os.path.isfile(shortcuts_path):
+        return {"status": "not_found", "appid": 0, "candidates": []}
+
+    norm_exe = _normalize_shortcut_path(exe_path)
+    if not norm_exe:
+        return {"status": "not_found", "appid": 0, "candidates": []}
+
+    from vdf import binary_load
+
+    try:
+        with open(shortcuts_path, "rb") as fh:
+            data = binary_load(fh, raise_on_remaining=True)
+    except Exception:
+        return {"status": "not_found", "appid": 0, "candidates": []}
+
+    shortcuts = data.get("shortcuts", {})
+    if not isinstance(shortcuts, dict):
+        return {"status": "not_found", "appid": 0, "candidates": []}
+
+    norm_start = _normalize_shortcut_path(start_dir or os.path.dirname(norm_exe))
+    norm_opts = _normalize_launch_options(launch_options)
+    norm_rom = _normalize_shortcut_path(rom_path)
+    pre_set = {_normalize_runtime_appid(a) for a in (pre_existing_appids or ()) if _normalize_runtime_appid(a)}
+    norm_assigned = _normalize_runtime_appid(assigned_appid)
+
+    owned_ids: set[int] = set()
+    if norm_assigned:
+        owned_ids.add(norm_assigned)
+    if game_id:
+        for g in load_installed_games():
+            if str(g.get("game_id", "")) == str(game_id):
+                aid = _normalize_runtime_appid(g.get("steam_appid", 0))
+                if aid:
+                    owned_ids.add(aid)
+
+    matches: list[dict] = []
+    for _key, sc in shortcuts.items():
+        if not isinstance(sc, dict):
+            continue
+        aid = _normalize_runtime_appid(sc.get("appid", 0))
+        if not aid:
+            continue
+        if _normalize_shortcut_path(sc.get("Exe", "")) != norm_exe:
+            continue
+        sc_start = _normalize_shortcut_path(sc.get("StartDir", ""))
+        sc_opts = _normalize_launch_options(sc.get("LaunchOptions", ""))
+        sc_rom = _shortcut_rom_key(sc, norm_rom)
+
+        if norm_start and sc_start and sc_start != norm_start:
+            continue
+        if norm_rom and sc_rom != norm_rom:
+            continue
+        if (norm_opts or not norm_rom) and sc_opts != norm_opts:
+            # 容忍仅有 LSFG 前缀差异时再对照严格模式：仅当未指定 launch_options 时严格等于 ""
+            if not (norm_opts and "lsfg" in sc_opts and norm_opts in sc_opts):
+                continue
+
+        matches.append({
+            "appid": aid,
+            "app_name": str(sc.get("AppName", "") or "").strip(),
+            "exe": norm_exe,
+            "launch_options": sc_opts,
+            "start_dir": sc_start,
+            "newly_created": bool(pre_existing_appids is not None and aid not in pre_set),
+            "owned": aid in owned_ids,
+        })
+
+    if not matches:
+        return {"status": "not_found", "appid": 0, "candidates": []}
+
+    if norm_assigned:
+        direct = [m for m in matches if m["appid"] == norm_assigned]
+        if len(direct) == 1:
+            return {"status": "matched", "appid": direct[0]["appid"], "candidate": direct[0], "candidates": matches}
+
+    newly_created = [m for m in matches if m["newly_created"]]
+    if len(newly_created) == 1:
+        return {"status": "matched", "appid": newly_created[0]["appid"], "candidate": newly_created[0], "candidates": matches}
+
+    owned = [m for m in matches if m["owned"]]
+    if len(owned) == 1:
+        return {"status": "matched", "appid": owned[0]["appid"], "candidate": owned[0], "candidates": matches}
+
+    if len(matches) == 1:
+        return {"status": "matched", "appid": matches[0]["appid"], "candidate": matches[0], "candidates": matches}
+
+    return {"status": "ambiguous", "appid": 0, "candidates": matches}
+
+
+def verify_shortcut_launch_config(
+    userdata_dir: str,
+    appid: int,
+    *,
+    expected_exe: str = "",
+    expected_start_dir: str = "",
+    expected_launch_options: str = "",
+    require_compat_tool: str = "",
+    expected_game_id: str = "",
+) -> dict:
+    """回读验证 Steam 快捷方式、兼容层与 installed_games 记录，区分已入库与可玩状态 (B7/L07)。"""
+    norm_appid = _normalize_runtime_appid(appid)
+    issues: list[str] = []
+    steam_imported = False
+    exe_ok = False
+    start_dir_ok = False
+    launch_opts_ok = True
+    compat_ok = True if not require_compat_tool else False
+    record_ok = True if not expected_game_id else False
+
+    shortcuts_path = os.path.join(userdata_dir, "config", "shortcuts.vdf") if userdata_dir else ""
+    if shortcuts_path and os.path.isfile(shortcuts_path) and norm_appid:
+        try:
+            from vdf import binary_load
+
+            with open(shortcuts_path, "rb") as fh:
+                vdf_data = binary_load(fh, raise_on_remaining=True)
+            entry = None
+            for _k, sc in (vdf_data.get("shortcuts") or {}).items():
+                if isinstance(sc, dict) and _normalize_runtime_appid(sc.get("appid", 0)) == norm_appid:
+                    entry = sc
+                    break
+            if entry is not None:
+                steam_imported = True
+                sc_exe = _normalize_shortcut_path(entry.get("Exe", ""))
+                sc_start = _normalize_shortcut_path(entry.get("StartDir", ""))
+                sc_opts = _normalize_launch_options(entry.get("LaunchOptions", ""))
+                exp_exe = _normalize_shortcut_path(expected_exe)
+                exp_start = _normalize_shortcut_path(expected_start_dir)
+                exp_opts = _normalize_launch_options(expected_launch_options)
+
+                exe_ok = bool(sc_exe) and (not exp_exe or sc_exe == exp_exe)
+                start_dir_ok = bool(sc_start) and (not exp_start or sc_start == exp_start)
+                if exp_opts and sc_opts != exp_opts:
+                    launch_opts_ok = False
+                    issues.append("launch_options_mismatch")
+                if not exe_ok:
+                    issues.append("exe_mismatch")
+                if not start_dir_ok:
+                    issues.append("start_dir_mismatch")
+            else:
+                issues.append("shortcut_not_in_vdf")
+        except Exception:
+            issues.append("shortcuts_vdf_read_failed")
+    elif norm_appid:
+        issues.append("shortcut_not_in_vdf")
+
+    if require_compat_tool and norm_appid and userdata_dir:
+        steam_root = os.path.dirname(os.path.dirname(userdata_dir))
+        cfg_path = os.path.join(steam_root, "config", "config.vdf")
+        if os.path.isfile(cfg_path):
+            try:
+                from vdf import load as vdf_load
+
+                with open(cfg_path, "r", encoding="utf-8", errors="ignore") as fh:
+                    cfg = vdf_load(fh)
+
+                def _find_compat_map(node):
+                    if not isinstance(node, dict):
+                        return None
+                    for key, val in node.items():
+                        if str(key).lower() == "compattoolmapping" and isinstance(val, dict):
+                            return val
+                    for val in node.values():
+                        if isinstance(val, dict):
+                            found = _find_compat_map(val)
+                            if found is not None:
+                                return found
+                    return None
+
+                compat_map = _find_compat_map(cfg)
+                if isinstance(compat_map, dict) and str(norm_appid) in compat_map:
+                    compat_ok = str((compat_map[str(norm_appid)] or {}).get("name", "")).strip() == require_compat_tool
+                if not compat_ok:
+                    issues.append("compat_tool_missing")
+            except Exception:
+                issues.append("config_vdf_read_failed")
+        else:
+            issues.append("config_vdf_missing")
+
+    if expected_game_id:
+        rec = next((g for g in load_installed_games() if str(g.get("game_id", "")) == str(expected_game_id)), None)
+        if rec and _normalize_runtime_appid(rec.get("steam_appid", 0)) == norm_appid:
+            record_ok = True
+        else:
+            issues.append("installed_record_mismatch")
+
+    verified_playable = steam_imported and exe_ok and start_dir_ok and launch_opts_ok and compat_ok and record_ok
+    return {
+        "steam_imported": steam_imported,
+        "verified_playable": verified_playable,
+        "exe_ok": exe_ok,
+        "start_dir_ok": start_dir_ok,
+        "launch_opts_ok": launch_opts_ok,
+        "compat_ok": compat_ok,
+        "record_ok": record_ok,
+        "issues": issues,
+    }

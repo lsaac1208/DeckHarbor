@@ -88,8 +88,8 @@ class TestTianyiResolverFolderList(unittest.TestCase):
                     session=None,
                     cookie="c",
                     share_id="sid1",
-                    share_code="yeie6rqaQZ3m",
-                    access_code="it8h",
+                    share_code="fixtureDisc",
+                    access_code="mock",
                     folder_id="root1",
                 )
             )
@@ -159,16 +159,16 @@ class TestPs3FcMdDownloads(unittest.TestCase):
             "game_id": "PS3CH002",
             "title": "GT赛车5/Gran Turismo 5",
             "platform": "ps3",
-            "down_url": "https://cloud.189.cn/t/yeie6rqaQZ3m",
-            "pwd": "it8h",
+            "down_url": "https://cloud.189.cn/t/fixtureDisc",
+            "pwd": "mock",
             "file_name": "CH002",
         }]
         tianyi = types.SimpleNamespace(
             resolve_share=AsyncMock(return_value=ShareInfo(
                 provider=CloudProviderId.TIANYI,
-                share_code="yeie6rqaQZ3m",
-                share_id="12553120299659",
-                access_code="it8h",
+                share_code="fixtureDisc",
+                share_id="900001",
+                access_code="mock",
                 title="ps3",
                 files=[
                     ShareFile(file_id="f_001", name="CH001", size_bytes=0, is_directory=True, path="CH001"),
@@ -185,11 +185,11 @@ class TestPs3FcMdDownloads(unittest.TestCase):
         )
         plugin = self._make_plugin(catalog, tianyi)
         res = asyncio.run(plugin.download_start({
-            "share_url": "https://cloud.189.cn/t/yeie6rqaQZ3m",
+            "share_url": "https://cloud.189.cn/t/fixtureDisc",
             "file_name": "CH002",
             "game_id": "PS3CH002",
             "game_title": "GT赛车5",
-            "access_code": "it8h",
+            "access_code": "mock",
         }))
 
         self.assertEqual(res["status"], "success", res)
@@ -218,9 +218,9 @@ class TestPs3FcMdDownloads(unittest.TestCase):
         tianyi = types.SimpleNamespace(
             resolve_share=AsyncMock(return_value=ShareInfo(
                 provider=CloudProviderId.TIANYI,
-                share_code="3MzqU3YjMn6v",
-                share_id="12553120370846",
-                access_code="lqe3",
+                share_code="fixtureEmu",
+                share_id="900002",
+                access_code="test",
                 title="fc",
                 files=[
                     ShareFile(file_id="id_1", name="敲冰块(简)[F0REVERD](JP)[ACT](0.18Mb).zip", size_bytes=18263, is_directory=False),
@@ -233,11 +233,11 @@ class TestPs3FcMdDownloads(unittest.TestCase):
         )
         plugin = self._make_plugin(catalog, tianyi)
         res = asyncio.run(plugin.download_start({
-            "share_url": "https://cloud.189.cn/web/share?code=3MzqU3YjMn6v",
+            "share_url": "https://cloud.189.cn/web/share?code=fixtureEmu",
             "file_name": "敲冰块(简)[NOKOH](JP)[ACT](0.37MB).zip",
             "game_id": "fc_2",
             "game_title": "敲冰块",
-            "access_code": "lqe3",
+            "access_code": "test",
         }))
 
         self.assertEqual(res["status"], "success", res)

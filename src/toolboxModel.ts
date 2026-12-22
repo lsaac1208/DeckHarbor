@@ -1,4 +1,8 @@
-export const APP_VERSION = "0.5.4";
+export const APP_VERSION = "1.0.4";
+const FRONTEND_BUILD_MARKER = "__DECKHARBOR_FRONTEND_BUILD__";
+export const FRONTEND_BUILD_ID = /^[0-9a-f]{12}$/.test(FRONTEND_BUILD_MARKER)
+  ? FRONTEND_BUILD_MARKER
+  : `dev-${APP_VERSION}`;
 
 export const STORAGE_CLEAN_TARGETS = {
   coverCache: "cover_cache",
@@ -27,6 +31,53 @@ export function diskUsedRatio(total?: number, free?: number): number {
 
 export function orphanHasSaves(item: { has_saves?: boolean } | null | undefined): boolean {
   return item?.has_saves === true;
+}
+
+export function orphanSaveStatus(
+  item: { has_saves?: boolean; save_status?: string; unidentified_count?: number } | null | undefined,
+): "has_saves" | "unidentified_saves" | "empty_prefix" {
+  if (item?.save_status === "has_saves" || item?.has_saves === true) return "has_saves";
+  if (item?.save_status === "unidentified_saves" || Number(item?.unidentified_count || 0) > 0) {
+    return "unidentified_saves";
+  }
+  return "empty_prefix";
+}
+
+export function pickRemovableMount<T extends { path?: string; is_removable?: boolean; mounted?: boolean }>(
+  mounts: readonly T[] | null | undefined,
+): T | null {
+  if (!mounts?.length) return null;
+  const removable = mounts.find(m => Boolean(m?.path) && m?.is_removable !== false && m?.mounted !== false);
+  return removable ?? null;
+}
+
+export function buildOrphanCleanPayload(
+  targets: string[],
+  items: readonly { appid: string | number; path: string; canonical_path?: string; preview_token?: string }[],
+  mode: "quarantine" | "delete" = "quarantine",
+) {
+  return {
+    targets,
+    orphan_items: items.map(item => ({
+      appid: String(item.appid),
+      path: String(item.canonical_path || item.path),
+      preview_token: item.preview_token,
+      mode,
+    })),
+  };
+}
+
+export function buildSnapshotRestorePayload(
+  gameId: string,
+  snapshotId: string,
+  preview: { preview_token?: string; scope?: "game" | "platform" },
+) {
+  return {
+    game_id: gameId,
+    snapshot_id: snapshotId,
+    expected_token: preview.preview_token,
+    allow_platform_scope: preview.scope === "platform",
+  };
 }
 
 export function unimportedRoms<T extends { already_imported?: boolean }>(roms: readonly T[]): T[] {

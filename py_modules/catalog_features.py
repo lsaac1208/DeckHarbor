@@ -50,18 +50,19 @@ class CatalogFeatures:
         self._catalog_grouped.clear()
 
     def _catalog_changed(self, key, items):
-        if items is not None:
-            if key == 'all':
-                self._catalog_legacy = items
-            elif key.startswith('source-'):
-                # Source refresh can complete while initialization is still reading other caches.
-                if not hasattr(self, '_catalog_public'):
-                    self._catalog_public = {}
-                self._catalog_public[key[7:]] = items
-            elif key.startswith('platform-'):
-                self._platform_cache[key[9:]] = items
-            if hasattr(self, '_catalog_public') and hasattr(self, '_catalog_legacy'):
-                self._rebuild_catalog()
+        if items is None:
+            return
+        if key == 'all':
+            self._catalog_legacy = items
+        elif key.startswith('source-'):
+            # Source refresh can complete while initialization is still reading other caches.
+            if not hasattr(self, '_catalog_public'):
+                self._catalog_public = {}
+            self._catalog_public[key[7:]] = items
+        elif key.startswith('platform-'):
+            self._platform_cache[key[9:]] = items
+        if hasattr(self, '_catalog_public') and hasattr(self, '_catalog_legacy'):
+            self._rebuild_catalog()
         try:
             emit = getattr(decky, 'emit', None) or getattr(decky, 'emit_event', None)
             if emit:

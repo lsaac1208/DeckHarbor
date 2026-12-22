@@ -93,6 +93,10 @@ def decorate_library_cover(game, proxy, *, home=None):
         appid = 0
     if appid < 1 or appid > 4294967295:
         appid = 0
+    manual_cover = bool(item.get("manual_cover") or ("cover_url" in (item.get("manual_overrides") or ())))
+    if manual_cover and cover:
+        item["cover_url"] = cover if cover.startswith("http://127.0.0.1:") else proxy(cover, title=title, title_en=title_en, platform=platform, appid=appid)
+        return item
     emulator = gid.endswith("_emulator") or game_type in {"emulator_tool", "emulator"} or title.endswith("模拟器")
     if emulator and not cover:
         icon = emulator_icon_url(platform)

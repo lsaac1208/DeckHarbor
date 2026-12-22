@@ -2,7 +2,19 @@ import { ActionButton as ButtonItem, ActionGrid, SelectField as DropdownItem, Pa
 import { SteamSpinner, Navigation, showModal } from "@decky/ui";
 import { openFilePicker, FileSelectionType, toaster } from "@decky/api";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { emulatorImportFirmware, emulatorInventory, emulatorRegisterLocal, emulatorConfigure, emulatorRestoreConfig, emulatorRemove, emulatorPrepareShortcut, emulatorDownload } from "./api";
+import {
+  emulatorConfigure,
+  emulatorDownload,
+  emulatorImpactPreview,
+  emulatorImportFirmware,
+  emulatorInventory,
+  emulatorMarkVerified,
+  emulatorPrepareShortcut,
+  emulatorRegisterLocal,
+  emulatorRemove,
+  emulatorRepairShortcuts,
+  emulatorRestoreConfig,
+} from "./api";
 import type { EmulatorDetail, DownloadTask } from "./api";
 import { ensureShortcut, importRomToSteam, requireData, runShortcut, announceLibraryChange } from "./steamLaunch";
 import { useI18n } from "./i18n";
@@ -75,8 +87,46 @@ export function EmulatorWorkspace() {
   const open = () => act(async () => {
     const prepared = requireData(await emulatorPrepareShortcut({ platform }));
     await runShortcut(await ensureShortcut(prepared));
+    try { await emulatorMarkVerified({ platform }); } catch {}
     return t("emu.launched");
   });
+  const previewAndRepairGames = async (targetPlatform: string) => {
+    const preview = requireData(await emulatorImpactPreview({ platform: targetPlatform }));
+    const autoList = preview.affected_games.filter(g => g.can_auto_repair);
+    if (!preview.affected_games.length) {
+      toaster.toast({ title: t("emu.repairGames"), body: t("emu.repairNone") });
+      return;
+    }
+    const modal = showModal(<ConfirmModal
+      strTitle={t("emu.repairImpactTitle")}
+      strOKButtonText={t("emu.repairGames")}
+      strCancelButtonText={t("common.cancel")}
+      onCancel={() => modal.Close()}
+      onOK={() => {
+        modal.Close();
+        void act(async () => {
+          const res = requireData(await emulatorRepairShortcuts({
+            platform: targetPlatform,
+            game_ids: autoList.map(g => g.game_id),
+            confirm: true,
+          }));
+          announceLibraryChange();
+          return t("emu.repairDone", { count: res.updated_count, skipped: res.skipped.length });
+        });
+      }}
+      strDescription={
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 260, overflowY: "auto" }}>
+          <div>{t("emu.repairImpactBody", { count: autoList.length, platform: targetPlatform.toUpperCase(), exe: preview.current_executable })}</div>
+          {preview.affected_games.map(g => (
+            <div key={g.game_id} style={{ padding: "6px 8px", background: "#152231", borderRadius: 6 }}>
+              <div><strong>{g.title}</strong> {!g.can_auto_repair && <span className="nfd-badge is-warn">{g.reason}</span>}</div>
+              <div className="nfd-path">{g.rom_path || g.steam_exe}</div>
+            </div>
+          ))}
+        </div>
+      }
+    />);
+  };
   const confirm = (title: string, description: string, operation: () => Promise<string | void>) => {
     const modal = showModal(<ConfirmModal strTitle={title} strDescription={description} strOKButtonText={t("emu.continue")} strCancelButtonText={t("common.cancel")}
       onCancel={() => modal.Close()} onOK={() => { modal.Close(); void act(operation); }} />);
@@ -85,11 +135,11 @@ export function EmulatorWorkspace() {
     <PageHeader title={t("emu.title")} subtitle={t("emu.subtitle")} actions={<><ButtonItem onClick={() => Navigation.Navigate(MY_LIBRARY_ROUTE)}>{t("emu.myGames")}</ButtonItem><ButtonItem disabled={busy} onClick={() => void load()}>{t("emu.refresh")}</ButtonItem></>} />
     {error && <div role="alert">{error}<ButtonItem onClick={() => void load()}>{t("common.retry")}</ButtonItem></div>}
     {loading ? <SteamSpinner style={{ width: 36, height: 36 }} /> : <>
-      <DropdownItem label={t("emu.platform")} selectedOption={platform} rgOptions={emulators.map(e => ({ data: e.platform, label: `${e.name} · ${e.adapter}${e.installed ? ` · ${t("emu.ready")}` : ""}` }))} onChange={o => { setPlatform(String(o.data)); setMessage(""); }} disabled={busy} />
+      <DropdownItem label={t("emu.platform")} selectedOption={platform} rgOptions={emulators.map(e => ({ data: e.platform, label: `${e.name} · ${e.adapter}${e.readiness_label ? ` · ${e.readiness_label}` : e.installed ? ` · ${t("emu.ready")}` : ""}` }))} onChange={o => { setPlatform(String(o.data)); setMessage(""); }} disabled={busy} />
       {emu && <>
         <div className="nfd-emulator-summary">
           <img src={`http://127.0.0.1:20065/emulator_icons/${emu.icon}`} alt="" style={{ width: 72, height: 64, objectFit: "contain" }} />
-          <div><strong style={{ fontSize: 20 }}>{emu.name} / {emu.adapter}</strong><div>{emu.installed ? (emu.external ? t("emu.linked") : t("emu.installed")) : t("emu.missing")}</div><div style={{ fontSize: 12, color: "#9fb2c5", overflowWrap: "anywhere" }}>{emu.executable || emu.install_dir}</div></div>
+          <div><strong style={{ fontSize: 20 }}>{emu.name} / {emu.adapter}</strong><div>{emu.readiness_label || (emu.installed ? (emu.external ? t("emu.linked") : t("emu.installed")) : t("emu.missing"))}</div>{!!emu.next_step && <div className="nfd-muted">{emu.next_step}</div>}<div style={{ fontSize: 12, color: "#9fb2c5", overflowWrap: "anywhere" }}>{emu.executable || emu.install_dir}</div></div>
         </div>
         <div className="nfd-emulator-columns"><div><Section title={t("emu.manage")}><ActionGrid>
           <ButtonItem disabled={busy || installing || emu.installed} onClick={() => void act(async () => {
@@ -99,7 +149,9 @@ export function EmulatorWorkspace() {
           })}>{installing ? t("emu.installing") : t("emu.download")}</ButtonItem>
           <ButtonItem disabled={busy || installing} onClick={() => void act(async () => {
             const path = await pick(); if (!path) return t("emu.cancelled");
-            requireData(await emulatorRegisterLocal({ platform, path })); return t("emu.linkedOk");
+            requireData(await emulatorRegisterLocal({ platform, path }));
+            void previewAndRepairGames(platform);
+            return t("emu.linkedOk");
           })}>{t("emu.linkLocal")}</ButtonItem>
           <ButtonItem disabled={busy || !emu.installed || installing} onClick={() => void open()}>{t("emu.launch")}</ButtonItem>
           <ButtonItem disabled={busy || !emu.installed || installing} onClick={() => void importRom()}>{t("emu.importRom")}</ButtonItem>
@@ -108,6 +160,13 @@ export function EmulatorWorkspace() {
             if (!result.ok) throw new Error(result.messages.join("；"));
             return result.messages.join("；") + ` · ${result.backup}`;
           })}>{t("emu.applyConfig")}</ButtonItem>
+          <ButtonItem disabled={busy || !emu.installed || installing} onClick={() => void previewAndRepairGames(platform)}>{t("emu.repairGames")}</ButtonItem>
+          {emu.readiness_stage === "needs_launch_verify" && (
+            <ButtonItem disabled={busy || installing} onClick={() => void act(async () => {
+              requireData(await emulatorMarkVerified({ platform }));
+              return t("emu.verifiedDone");
+            })}>{t("emu.markVerified")}</ButtonItem>
+          )}
           <ButtonItem disabled={busy || !emu.installed || !emu.latest_backup || installing} onClick={() => confirm(t("emu.restoreTitle"), t("emu.restoreBody", { backup: emu.latest_backup }), async () => {
             const result = requireData(await emulatorRestoreConfig({ platform, backup: emu.latest_backup })); return result.messages.join("；");
           })}>{t("emu.restoreConfig")}</ButtonItem>

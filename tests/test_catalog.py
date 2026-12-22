@@ -156,3 +156,84 @@ class PluginCatalogTests(unittest.IsolatedAsyncioTestCase):
         item=dict(GAME,acquisition='external',action_url='https://flathub.org/apps/example',source_id='flathub')
         self.assertEqual(normalize_play_later_payload(item)['action_url'],item['action_url'])
         self.assertEqual(normalize_play_later_payload(item)['acquisition'],'external')
+
+    async def test_play_later_disambiguates_shared_url_and_preserves_offline_fields(self):
+        import os
+        import play_later
+        prev_home = os.environ.get('DECKY_USER_HOME')
+        os.environ['DECKY_USER_HOME'] = self.tmp.name
+        try:
+            shared = 'https://cloud.189.cn/t/shared-folder'
+            added_a, view_a = play_later.upsert_play_later_item({
+                'game_id': 'game-a',
+                'title': 'Alpha Game',
+                'title_zh': '阿尔法',
+                'platform': 'pc',
+                'down_url': shared,
+                'file_name': 'alpha.zip',
+                'cover_url': 'https://img/alpha.jpg',
+                'version': 'v1.2',
+                'size_bytes': 123456,
+            })
+            added_b, view_b = play_later.upsert_play_later_item({
+                'game_id': 'game-b',
+                'title': 'Beta Game',
+                'platform': 'pc',
+                'down_url': shared,
+                'file_name': 'beta.zip',
+            })
+            self.assertTrue(added_a)
+            self.assertTrue(added_b)
+            self.assertNotEqual(view_a['play_later_id'], view_b['play_later_id'])
+
+            # External game with action_url (no down_url) works cleanly
+            added_ext, view_ext = play_later.upsert_play_later_item({
+                'game_id': 'flathub:demo',
+                'title': 'External App',
+                'platform': 'pc',
+                'source_id': 'flathub',
+                'acquisition': 'external',
+                'action_url': 'https://flathub.org/apps/org.demo.App',
+            })
+            self.assertTrue(added_ext)
+            self.assertEqual(view_ext['action_url'], 'https://flathub.org/apps/org.demo.App')
+
+            # Blank incremental fields never wipe non-empty offline metadata (U10)
+            added_again, updated_a = play_later.upsert_play_later_item({
+                'play_later_id': view_a['play_later_id'],
+                'game_id': 'game-a',
+                'title': 'Alpha Game',
+                'down_url': shared,
+                'cover_url': '',
+                'version': '',
+                'size_bytes': 0,
+            })
+            self.assertFalse(added_again)
+            self.assertEqual(updated_a['cover_url'], 'https://img/alpha.jpg')
+            self.assertEqual(updated_a['version'], 'v1.2')
+            self.assertEqual(updated_a['size_bytes'], 123456)
+            self.assertEqual(len(play_later.load_play_later_items()), 3)
+        finally:
+            if prev_home is None:
+                os.environ.pop('DECKY_USER_HOME', None)
+            else:
+                os.environ['DECKY_USER_HOME'] = prev_home
+
+    async def test_failed_catalog_refresh_does_not_emit_catalog_updated(self):
+        emitted = []
+        import catalog_features
+        orig_emit = getattr(catalog_features.decky, 'emit', None)
+        catalog_features.decky.emit = lambda ev, key: emitted.append((ev, key))
+        try:
+            self.p._catalog_changed('source-flathub', None)
+            self.assertEqual(emitted, [])
+            self.p._catalog_changed('source-flathub', [dict(GAME, source_id='flathub')])
+            self.assertEqual(emitted, [('catalog_updated', 'source-flathub')])
+        finally:
+            if orig_emit is None:
+                try:
+                    delattr(catalog_features.decky, 'emit')
+                except AttributeError:
+                    pass
+            else:
+                catalog_features.decky.emit = orig_emit

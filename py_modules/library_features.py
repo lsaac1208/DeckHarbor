@@ -8,7 +8,13 @@ import uuid
 
 from emulator_manager import EmulatorManager
 from emulator_registry import EMULATOR_PLATFORMS
-from installed_games import load_installed_games, add_installed_game, remove_installed_game
+from installed_games import (
+    load_installed_games,
+    add_installed_game,
+    remove_installed_game,
+    evaluate_game_availability,
+    relocate_installed_game,
+)
 from library_state import LibraryState
 
 
@@ -30,6 +36,16 @@ class LibraryFeatures:
             result = await self.list_installed_games()
             if result.get('status') != 'success': return result
             games = self._library_history().enrich(result['data']['games'])
+            try:
+                from save_snapshots import summarize_snapshots_by_game
+                state_dir = Path(self._settings_path()).parent
+                snap_map = await asyncio.to_thread(summarize_snapshots_by_game, state_dir, games)
+                for g in games:
+                    gid = str(g.get('game_id') or '')
+                    if gid in snap_map:
+                        g['snapshot_status'] = snap_map[gid]
+            except Exception:
+                pass
             return ok({'games': games, 'show_playtime': bool(self._load_settings_dict().get('show_playtime_widget', True))})
         except Exception as exc: return error(exc)
 
@@ -44,10 +60,15 @@ class LibraryFeatures:
 
     async def library_forget(self, payload=None):
         try:
-            gid = str((payload or {}).get('game_id', ''))
+            payload = payload or {}
+            gid = str(payload.get('game_id', ''))
+            remove_shortcut = bool(payload.get('remove_shortcut', False))
             if await self._library_game_running(gid): raise ValueError('游戏运行中，请先退出')
+            from installed_games import plan_game_removal
+            plan = plan_game_removal(gid, mode='forget_with_shortcut' if remove_shortcut else 'forget_only')
+            if not plan.get('found'): raise ValueError('游戏记录不存在')
             if not remove_installed_game(gid): raise ValueError('游戏记录不存在')
-            return ok({'ok': True})
+            return ok({'ok': True, 'remove_shortcut': remove_shortcut})
         except Exception as exc: return error(exc)
 
     async def library_launch_info(self, payload=None):
@@ -55,30 +76,114 @@ class LibraryFeatures:
             gid = str((payload or {}).get('game_id', ''))
             game = next((g for g in load_installed_games() if str(g.get('game_id')) == gid), None)
             if not game: raise ValueError('游戏记录不存在')
-            if game.get('rom_path'):
-                if not Path(game['rom_path']).is_file(): raise ValueError('ROM 已移动或存储设备未连接，请重新导入')
-                emulator = self._emulator_manager().executable(str(game.get('platform', '')))
-                if not emulator: raise ValueError('请先在模拟器中心安装或关联该平台模拟器')
-                if game.get('steam_exe') != emulator:
-                    raise ValueError('模拟器位置已改变，请在模拟器中心重新导入此 ROM 以更新快捷方式')
-            if game.get('steam_exe') and not Path(game['steam_exe']).is_file(): raise ValueError('启动程序已移动或存储设备未连接')
+            platform = str(game.get('platform', '') or '').strip().lower()
+            emu_info = None
+            if game.get('rom_path') or str(game.get('game_type') or '').lower() == 'emulator_rom':
+                exe = self._emulator_manager().executable(platform)
+                emu_info = {'platform': platform, 'installed': bool(exe), 'executable': exe or ''}
+            availability = evaluate_game_availability(game, emulator_info=emu_info)
+            if not availability.get('available'):
+                raise ValueError(availability.get('availability_reason') or '游戏当前不可用，请检查安装目录或存储挂载')
             return ok({'game_id': gid, 'title': game.get('title') or game.get('title_zh') or gid,
                        'appid': int(game.get('steam_appid', 0)) & 0xffffffff,
                        'executable': game.get('steam_exe', ''), 'start_dir': game.get('start_dir') or game.get('install_dir', ''),
                        'launch_options': game.get('launch_options', ''), 'compat_tool': game.get('compat_tool', '')})
         except Exception as exc: return error(exc)
 
+    async def library_relocate_game(self, payload=None):
+        try:
+            payload = payload or {}
+            gid = str(payload.get('game_id') or '').strip()
+            new_path = str(payload.get('path') or '').strip()
+            if not gid or not new_path:
+                raise ValueError('请提供游戏 ID 和新的有效文件路径')
+            if await self._library_game_running(gid):
+                raise ValueError('游戏运行中，请先退出后再重新定位')
+            result = await asyncio.to_thread(relocate_installed_game, gid, new_path)
+            if not result.get('ok'):
+                raise ValueError(result.get('error') or '重新定位失败')
+            if hasattr(self, '_installed_appids_cache'):
+                self._installed_appids_cache = None
+            return ok({'ok': True, 'game': result['game']})
+        except Exception as exc: return error(exc)
+
     async def library_link_shortcut(self, payload=None):
         try:
             payload = payload or {}
-            gid = str(payload.get('game_id', ''))
-            appid = int(payload.get('appid', 0)) & 0xffffffff
-            if not appid: raise ValueError('Steam 快捷方式编号无效')
+            gid = str(payload.get('game_id', '') or '').strip()
+            if not gid:
+                raise ValueError('缺少 game_id')
             game = next((g for g in load_installed_games() if str(g.get('game_id')) == gid), None)
-            if not game: raise ValueError('游戏记录不存在')
-            game['steam_appid'] = appid
-            add_installed_game(game)
-            return ok({'ok': True})
+            if not game:
+                raise ValueError('游戏记录不存在')
+            updated = dict(game)
+            if bool(payload.get('skip', False)):
+                updated['shortcut_link_skipped'] = True
+                updated['managed_files'] = bool(updated.get('managed_files', False))
+                updated['_manual_edit'] = True
+                add_installed_game(updated)
+                if hasattr(self, '_installed_appids_cache'):
+                    self._installed_appids_cache = None
+                return ok({'ok': True, 'skipped': True, 'appid': int(updated.get('steam_appid', 0) or 0)})
+
+            appid = int(payload.get('appid', 0) or 0) & 0xffffffff
+            if not appid:
+                raise ValueError('Steam 快捷方式编号无效')
+            updated['steam_appid'] = appid
+            updated.pop('shortcut_candidates', None)
+            updated.pop('shortcut_link_skipped', None)
+            # 非插件安装条目严格保持 managed_files=False，不因重新关联入口误升权为插件托管文件 (M2)
+            updated['managed_files'] = bool(game.get('managed_files', False))
+            overrides = set(updated.get('manual_overrides') or [])
+            if payload.get('title') is not None and str(payload.get('title')).strip():
+                custom_title = str(payload.get('title')).strip()
+                updated['title'] = custom_title
+                updated['title_zh'] = custom_title
+                overrides.add('title')
+            if payload.get('cover_url') is not None and str(payload.get('cover_url')).strip():
+                updated['cover_url'] = str(payload.get('cover_url')).strip()
+                updated['manual_cover'] = True
+                overrides.add('cover_url')
+            if overrides:
+                updated['manual_overrides'] = sorted(overrides)
+            updated['_manual_edit'] = True
+            add_installed_game(updated)
+            if hasattr(self, '_installed_appids_cache'):
+                self._installed_appids_cache = None
+            return ok({'ok': True, 'appid': appid, 'managed_files': bool(updated['managed_files'])})
+        except Exception as exc: return error(exc)
+
+    async def library_update_entry(self, payload=None):
+        """手工编辑游戏标题或封面，记入 manual_overrides 以防刷新或修复覆盖 (M2)。"""
+        try:
+            payload = payload or {}
+            gid = str(payload.get('game_id') or '').strip()
+            if not gid:
+                raise ValueError('缺少 game_id')
+            game = next((g for g in load_installed_games() if str(g.get('game_id')) == gid), None)
+            if not game:
+                raise ValueError('游戏记录不存在')
+            updated = dict(game)
+            overrides = set(updated.get('manual_overrides') or [])
+            if 'title' in payload and str(payload.get('title') or '').strip():
+                new_title = str(payload['title']).strip()
+                updated['title'] = new_title
+                updated['title_zh'] = new_title
+                overrides.add('title')
+            if 'cover_url' in payload:
+                new_cover = str(payload.get('cover_url') or '').strip()
+                if new_cover:
+                    updated['cover_url'] = new_cover
+                    updated['manual_cover'] = True
+                    overrides.add('cover_url')
+                else:
+                    updated.pop('manual_cover', None)
+                    overrides.discard('cover_url')
+            updated['manual_overrides'] = sorted(overrides)
+            updated['managed_files'] = bool(game.get('managed_files', False))
+            updated['_manual_edit'] = True
+            add_installed_game(updated)
+            return ok({'ok': True, 'game': {k: v for k, v in updated.items() if k != '_manual_edit'}})
         except Exception as exc: return error(exc)
 
     async def emulator_inventory(self):
@@ -172,6 +277,42 @@ class LibraryFeatures:
                 'launch_options': emulator_launch_options(platform, executable), 'game_type': 'emulator', 'managed_files': False, 'steam_appid': existing.get('steam_appid', 0)}))
         except Exception as exc: return error(exc)
 
+    async def emulator_mark_verified(self, payload=None):
+        """记录指定平台模拟器已完成启动验证 (E1 / T08)。"""
+        try:
+            platform = str((payload or {}).get('platform', ''))
+            return ok(await asyncio.to_thread(self._emulator_manager().mark_launch_verified, platform))
+        except Exception as exc: return error(exc)
+
+    async def emulator_impact_preview(self, payload=None):
+        """预览变更模拟器后受影响的游戏与启动入口清单 (E2 / T11)。"""
+        try:
+            payload = payload or {}
+            platform = str(payload.get('platform', ''))
+            new_exe = str(payload.get('new_executable', '') or '')
+            return ok(await asyncio.to_thread(self._emulator_manager().preview_impact, platform, new_executable=new_exe))
+        except Exception as exc: return error(exc)
+
+    async def emulator_repair_shortcuts(self, payload=None):
+        """按用户确认列表批量修复关联 ROM 的 Steam 入口与启动参数 (E2 / T11)。"""
+        try:
+            payload = payload or {}
+            platform = str(payload.get('platform', ''))
+            game_ids = payload.get('game_ids')
+            confirm = bool(payload.get('confirm', False))
+            async with self._emulator_lock(platform):
+                await self._check_emulator_idle(platform)
+                res = await asyncio.to_thread(
+                    self._emulator_manager().repair_affected_shortcuts,
+                    platform,
+                    game_ids=game_ids,
+                    confirm=confirm,
+                )
+                if hasattr(self, '_installed_appids_cache'):
+                    self._installed_appids_cache = None
+                return ok(res)
+        except Exception as exc: return error(exc)
+
     def _prepare_library_import(self, game):
         if not hasattr(self, '_library_imports'): self._library_imports = {}
         now = time.monotonic()
@@ -198,9 +339,11 @@ class LibraryFeatures:
             gid = 'local_' + platform + '_' + hashlib.sha256(str(path).encode()).hexdigest()[:20]
             existing = next((g for g in load_installed_games() if g.get('game_id') == gid and g.get('steam_exe') == executable), {})
             title = str(payload.get('title') or path.stem).strip()[:200]
+            rom_size = path.stat().st_size
             return ok(self._prepare_library_import({'game_id': gid, 'title': title, 'platform': platform, 'game_type': 'emulator_rom',
                 'steam_exe': executable, 'rom_path': str(path), 'launch_options': emulator_launch_options(platform, executable, str(path)),
-                'start_dir': str(Path(executable).parent), 'install_dir': str(path.parent), 'size_bytes': path.stat().st_size,
+                'start_dir': str(Path(executable).parent), 'install_dir': str(path.parent),
+                'download_bytes': 0, 'install_size_bytes': rom_size, 'size_bytes': rom_size,
                 'managed_files': False, 'steam_appid': existing.get('steam_appid', 0)}))
         except Exception as exc: return error(exc)
 

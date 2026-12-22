@@ -331,6 +331,11 @@ class CoverResolver:
         return stats
 
     async def _repair_one(self, session, game: dict, fetch_cover_fn, home, force: bool) -> str:
+        if (
+            game.get("manual_cover")
+            or "cover_url" in (game.get("manual_overrides") or ())
+        ) and game.get("cover_url"):
+            return "already_ok"
         cover = str(game.get("cover_url") or "").strip()
         platform = str(game.get("platform") or "").strip()
         title = str(game.get("title") or game.get("title_zh") or "")

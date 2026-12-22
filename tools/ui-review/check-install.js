@@ -38,10 +38,24 @@
   check('retry creates one task', calls('download').length === 2 && calls('started').length === 1);
   await wait(450);
   await show('cancel');
-  button('取消').click(); await wait(450);
+  button('关闭').click(); await wait(450);
   check('cancel works without a download', calls('close').length === 1 && calls('download').length === 0);
-  await show('more');
-  button('···').click(); await wait(100);
-  check('more opens its menu', calls('menu').length === 1);
+  await show('play-later');
+  button('稍后再玩').click(); await wait(300);
+  check('play later keeps details open and starts no download', calls('playLater').length === 1 && calls('download').length === 0 && !calls('close').length);
+  await __nfdPreviewSetLocale('en');
+  const preflight = __nfdPreviewLoad('PrelaunchSyncModal');
+  const offline = preflight.askPrelaunchOfflineContinue({});
+  const m=window.__nfdPreviewModal;
+  check('offline launch explains local saves in English',m.strOKButtonText==='Continue offline' && m.strDescription.includes('local saves'));
+  m.onCancel();
+  check('offline cancel blocks launch',await offline===false);
+  const conflict = preflight.askPrelaunchConflictResolution('fixture',{});
+  const c=window.__nfdPreviewModal;
+  const text=JSON.stringify(c.strDescription,(k,v)=>k==='_owner'?undefined:v);
+  check('conflict offers local, cloud and both in English', c.strOKButtonText.includes('Keep both') && text.includes('Keep local saves') && text.includes('Use cloud saves') && !/[\u4e00-\u9fff]/.test(text));
+  c.onCancel();
+  check('conflict cancel blocks launch',await conflict===false);
+  await __nfdPreviewSetLocale('zh-CN');
   return { environment: 'Steam native controls with fixture RPC; confirm callback invoked directly; not physical gamepad', checks };
 })()

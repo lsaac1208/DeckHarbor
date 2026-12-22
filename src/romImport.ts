@@ -113,6 +113,43 @@ async function setShortcutName(appid: number, name: string, Apps: any) {
   }
 }
 
+export type BatchImportItemStatus = "pending" | "importing" | "ok" | "failed";
+
+export interface BatchImportItem<T extends { path: string; platform: string; title?: string } = { path: string; platform: string; title?: string }> {
+  rom: T;
+  status: BatchImportItemStatus;
+  error?: string;
+}
+
+export function freezeBatchImportItems<T extends { path: string; platform: string; title?: string }>(
+  roms: readonly T[],
+  selectedPaths: readonly string[],
+): BatchImportItem<T>[] {
+  const chosen = new Set(selectedPaths);
+  return roms
+    .filter(r => chosen.has(r.path))
+    .map(rom => ({ rom, status: "pending" as const }));
+}
+
+export function updateBatchItemResult<T extends { path: string; platform: string; title?: string }>(
+  items: readonly BatchImportItem<T>[],
+  path: string,
+  status: BatchImportItemStatus,
+  error = "",
+): BatchImportItem<T>[] {
+  return items.map(item => (
+    item.rom.path === path
+      ? { ...item, status, ...(error ? { error } : { error: undefined }) }
+      : item
+  ));
+}
+
+export function retriableBatchPaths<T extends { path: string; platform: string; title?: string }>(
+  items: readonly BatchImportItem<T>[],
+): string[] {
+  return items.filter(item => item.status === "failed").map(item => item.rom.path);
+}
+
 async function ensureAppRegistered(appid: number, Apps: any) {
   try {
     await new Promise<void>((resolve) => {

@@ -1,0 +1,1560 @@
+{
+  "input": {
+    "focusVisible": true,
+    "tabForward": true,
+    "tabBackward": true,
+    "disabledDuringDownload": true,
+    "downloadStarted": true,
+    "downloadErrorShown": true,
+    "modalCancelled": true,
+    "playLaterTriggered": true,
+    "settingsAlertRecovered": true,
+    "toolboxAccessible": true
+  },
+  "install": {
+    "environment": "Steam native controls with fixture RPC; confirm callback invoked directly; not physical gamepad",
+    "checks": [
+      {
+        "name": "click: rendered",
+        "pass": true
+      },
+      {
+        "name": "click starts exactly one download",
+        "pass": true
+      },
+      {
+        "name": "selected file is sent",
+        "pass": true
+      },
+      {
+        "name": "success closes details",
+        "pass": true
+      },
+      {
+        "name": "gamepad: rendered",
+        "pass": true
+      },
+      {
+        "name": "gamepad confirm callback is bound",
+        "pass": true
+      },
+      {
+        "name": "confirm callback plus click starts exactly one download",
+        "pass": true
+      },
+      {
+        "name": "failure: rendered",
+        "pass": true
+      },
+      {
+        "name": "failure stays visible and allows retry",
+        "pass": true
+      },
+      {
+        "name": "retry creates one task",
+        "pass": true
+      },
+      {
+        "name": "cancel: rendered",
+        "pass": true
+      },
+      {
+        "name": "cancel works without a download",
+        "pass": true
+      },
+      {
+        "name": "play-later: rendered",
+        "pass": true
+      },
+      {
+        "name": "play later keeps details open and starts no download",
+        "pass": true
+      },
+      {
+        "name": "offline launch explains local saves in English",
+        "pass": true
+      },
+      {
+        "name": "offline cancel blocks launch",
+        "pass": true
+      },
+      {
+        "name": "conflict offers local, cloud and both in English",
+        "pass": true
+      },
+      {
+        "name": "conflict cancel blocks launch",
+        "pass": true
+      }
+    ]
+  },
+  "layout": {
+    "summary": {
+      "checks": 208,
+      "issueCount": 0,
+      "reducedMotionActive": true,
+      "reducedTransition": "0s"
+    },
+    "issues": [],
+    "checks": [
+      {
+        "label": "zh-CN:library 1280x800",
+        "buttons": 23,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:install-long 1280x800",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:install-err 1280x800",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings 1280x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/基础 1280x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/界面 1280x800",
+        "buttons": 12,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/运行 1280x800",
+        "buttons": 9,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/模拟器 1280x800",
+        "buttons": 22,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/账号 1280x800",
+        "buttons": 14,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/云存档 1280x800",
+        "buttons": 9,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/日志 1280x800",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/关于与构建 1280x800",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:emulator 1280x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover 1280x800",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/我的游戏 1280x800",
+        "buttons": 31,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/发现 1280x800",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/PC游戏 1280x800",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/模拟器游戏 1280x800",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/搜索与目录 1280x800",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/稍后再玩 1280x800",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/来源 1280x800",
+        "buttons": 15,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox 1280x800",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox/空间与兼容层 1280x800",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox/模拟器与 ROM 雷达 1280x800",
+        "buttons": 6,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox/本地存档时光机 1280x800",
+        "buttons": 20,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox/版本更新 1280x800",
+        "buttons": 6,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:login 1280x800",
+        "buttons": 1,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:sources 1280x800",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:switch 1280x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:external-steam 1280x800",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:external-flathub 1280x800",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:external-homebrew 1280x800",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:library 1280x720",
+        "buttons": 23,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:install-long 1280x720",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:install-err 1280x720",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings 1280x720",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/基础 1280x720",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/界面 1280x720",
+        "buttons": 12,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/运行 1280x720",
+        "buttons": 9,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/模拟器 1280x720",
+        "buttons": 22,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/账号 1280x720",
+        "buttons": 14,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/云存档 1280x720",
+        "buttons": 9,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/日志 1280x720",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/关于与构建 1280x720",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:emulator 1280x720",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover 1280x720",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/我的游戏 1280x720",
+        "buttons": 31,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/发现 1280x720",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/PC游戏 1280x720",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/模拟器游戏 1280x720",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/搜索与目录 1280x720",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/稍后再玩 1280x720",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/来源 1280x720",
+        "buttons": 15,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox 1280x720",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox/空间与兼容层 1280x720",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox/模拟器与 ROM 雷达 1280x720",
+        "buttons": 6,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox/本地存档时光机 1280x720",
+        "buttons": 20,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox/版本更新 1280x720",
+        "buttons": 6,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:login 1280x720",
+        "buttons": 1,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:sources 1280x720",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:switch 1280x720",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:external-steam 1280x720",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:external-flathub 1280x720",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:external-homebrew 1280x720",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:library 800x600",
+        "buttons": 23,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:install-long 800x600",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:install-err 800x600",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings 800x600",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/基础 800x600",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/界面 800x600",
+        "buttons": 12,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/运行 800x600",
+        "buttons": 9,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/模拟器 800x600",
+        "buttons": 22,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/账号 800x600",
+        "buttons": 14,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/云存档 800x600",
+        "buttons": 9,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/日志 800x600",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:settings/关于与构建 800x600",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:emulator 800x600",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover 800x600",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/我的游戏 800x600",
+        "buttons": 31,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/发现 800x600",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/PC游戏 800x600",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/模拟器游戏 800x600",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/搜索与目录 800x600",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/稍后再玩 800x600",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:discover/来源 800x600",
+        "buttons": 15,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox 800x600",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox/空间与兼容层 800x600",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox/模拟器与 ROM 雷达 800x600",
+        "buttons": 6,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox/本地存档时光机 800x600",
+        "buttons": 20,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:toolbox/版本更新 800x600",
+        "buttons": 6,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:login 800x600",
+        "buttons": 1,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:sources 800x600",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:switch 800x600",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:external-steam 800x600",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:external-flathub 800x600",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:external-homebrew 800x600",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:home/qam 300x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:home/qam/首页 300x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:home/qam/我的游戏 300x800",
+        "buttons": 26,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:home/qam/关于 300x800",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:home/qam 360x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:home/qam/首页 360x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:home/qam/我的游戏 360x800",
+        "buttons": 26,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "zh-CN:home/qam/关于 360x800",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:library 1280x800",
+        "buttons": 23,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:install-long 1280x800",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:install-err 1280x800",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings 1280x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/General 1280x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Interface 1280x800",
+        "buttons": 12,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Runtime 1280x800",
+        "buttons": 9,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Emulators 1280x800",
+        "buttons": 22,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Account 1280x800",
+        "buttons": 14,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Cloud saves 1280x800",
+        "buttons": 9,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Logs 1280x800",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/About & Build 1280x800",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:emulator 1280x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover 1280x800",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/My Games 1280x800",
+        "buttons": 31,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Discover 1280x800",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/PC Games 1280x800",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Emulators 1280x800",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Catalog & Search 1280x800",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Play Later 1280x800",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Sources 1280x800",
+        "buttons": 15,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox 1280x800",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox/Storage & Proton 1280x800",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox/Emu & ROM Radar 1280x800",
+        "buttons": 6,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox/Save Snapshots 1280x800",
+        "buttons": 20,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox/Updates 1280x800",
+        "buttons": 6,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:login 1280x800",
+        "buttons": 1,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:sources 1280x800",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:switch 1280x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:external-steam 1280x800",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:external-flathub 1280x800",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:external-homebrew 1280x800",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:library 1280x720",
+        "buttons": 23,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:install-long 1280x720",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:install-err 1280x720",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings 1280x720",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/General 1280x720",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Interface 1280x720",
+        "buttons": 12,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Runtime 1280x720",
+        "buttons": 9,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Emulators 1280x720",
+        "buttons": 22,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Account 1280x720",
+        "buttons": 14,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Cloud saves 1280x720",
+        "buttons": 9,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Logs 1280x720",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/About & Build 1280x720",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:emulator 1280x720",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover 1280x720",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/My Games 1280x720",
+        "buttons": 31,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Discover 1280x720",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/PC Games 1280x720",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Emulators 1280x720",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Catalog & Search 1280x720",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Play Later 1280x720",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Sources 1280x720",
+        "buttons": 15,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox 1280x720",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox/Storage & Proton 1280x720",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox/Emu & ROM Radar 1280x720",
+        "buttons": 6,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox/Save Snapshots 1280x720",
+        "buttons": 20,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox/Updates 1280x720",
+        "buttons": 6,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:login 1280x720",
+        "buttons": 1,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:sources 1280x720",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:switch 1280x720",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:external-steam 1280x720",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:external-flathub 1280x720",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:external-homebrew 1280x720",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:library 800x600",
+        "buttons": 23,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:install-long 800x600",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:install-err 800x600",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings 800x600",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/General 800x600",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Interface 800x600",
+        "buttons": 12,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Runtime 800x600",
+        "buttons": 9,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Emulators 800x600",
+        "buttons": 22,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Account 800x600",
+        "buttons": 14,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Cloud saves 800x600",
+        "buttons": 9,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/Logs 800x600",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:settings/About & Build 800x600",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:emulator 800x600",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover 800x600",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/My Games 800x600",
+        "buttons": 31,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Discover 800x600",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/PC Games 800x600",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Emulators 800x600",
+        "buttons": 10,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Catalog & Search 800x600",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Play Later 800x600",
+        "buttons": 8,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:discover/Sources 800x600",
+        "buttons": 15,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox 800x600",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox/Storage & Proton 800x600",
+        "buttons": 11,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox/Emu & ROM Radar 800x600",
+        "buttons": 6,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox/Save Snapshots 800x600",
+        "buttons": 20,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:toolbox/Updates 800x600",
+        "buttons": 6,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:login 800x600",
+        "buttons": 1,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:sources 800x600",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:switch 800x600",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:external-steam 800x600",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:external-flathub 800x600",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:external-homebrew 800x600",
+        "buttons": 3,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:home/qam 300x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:home/qam/Home 300x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:home/qam/My Games 300x800",
+        "buttons": 26,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:home/qam/About 300x800",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:home/qam 360x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:home/qam/Home 360x800",
+        "buttons": 13,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:home/qam/My Games 360x800",
+        "buttons": 26,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      },
+      {
+        "label": "en:home/qam/About 360x800",
+        "buttons": 4,
+        "overflow": false,
+        "overlaps": 0,
+        "reducedRule": true
+      }
+    ]
+  },
+  "frontend_build_id": "22ccbfb9e589",
+  "scope": "Steam Deck OLED, isolated Steam UI preview. Fixture RPCs, synthetic events. No physical controller or touch acceptance."
+}

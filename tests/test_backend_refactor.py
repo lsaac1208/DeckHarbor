@@ -357,13 +357,15 @@ class BackendRefactorTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(installed_games, "_json_path", lambda: str(index)):
             root = self.tmp_path / "game"
             root.mkdir()
+            (root / "game.bin").write_bytes(b"1")
             game = {"game_id": "game", "steam_appid": 101, "platform": "pc", "install_dir": str(root)}
             installed_games.save_installed_games([game])
             with patch.object(installed_games, "validate_games", wraps=installed_games.validate_games) as validate:
                 self.assertEqual((await plugin.installed_shortcut_appids())["data"], {"appids": [101]})
                 self.assertEqual((await plugin.installed_shortcut_appids())["data"], {"appids": [101]})
                 self.assertEqual(validate.call_count, 1)
-                index.write_text('[{"game_id":"game","platform":"pc","steam_appid":202}]')
+                import json as _json
+                index.write_text(_json.dumps([{"game_id": "game", "platform": "pc", "steam_appid": 202, "install_dir": str(root)}]))
                 self.assertEqual((await plugin.installed_shortcut_appids())["data"], {"appids": [202]})
                 self.assertEqual(validate.call_count, 2)
                 stamp, expires, ids = plugin._installed_appids_cache

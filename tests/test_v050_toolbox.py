@@ -454,5 +454,160 @@ class HardeningTests(Workspace, unittest.IsolatedAsyncioTestCase):
         plugin._download_image.assert_awaited_once_with("https://example.com/portrait.png", timeout=15)
 
 
+class Gate055RegressionTests(Workspace, unittest.IsolatedAsyncioTestCase):
+    """A7 P0/P1 release gate tests routed end-to-end through main.Plugin()."""
+
+    def setUp(self):
+        super().setUp()
+        self.steam = self.home / ".local/share/Steam"
+        self.library = self.steam / "steamapps"
+        self.card_library = self.home / "card_lib/steamapps"
+        self.library.mkdir(parents=True, exist_ok=True)
+        self.card_library.mkdir(parents=True, exist_ok=True)
+
+    def _vdf_path(self, p: Path) -> str:
+        return str(p).replace("\\", "\\\\")
+
+    async def test_a7_p0_t01_t02_t03_dual_drive_unrecognized_saves_and_quarantine_roundtrip(self):
+        # 0.5.4 bug baseline: clean({"orphan_appids": ["999111"]}) wiped every disk copy of 999111 and marked slot.dat as "no saves".
+        # 0.5.5 fix: bind target canonical_path + preview_token, surface unidentified_saves + offline_libraries, quarantine reversibly, leave sibling drive untouched.
+        lib_vdf = (
+            '"libraryfolders"\n{\n'
+            '  "0"\n  {\n'
+            f'    "path" "{self._vdf_path(self.steam)}"\n'
+            '    "mounted" "1"\n'
+            '  }\n'
+            '  "1"\n  {\n'
+            f'    "path" "{self._vdf_path(self.home / "card_lib")}"\n'
+            '    "mounted" "1"\n'
+            '  }\n'
+            '  "2"\n  {\n'
+            '    "path" "/run/media/missing_sd"\n'
+            '    "mounted" "0"\n'
+            '    "label" "MissingSD"\n'
+            '    "apps"\n    {\n'
+            '      "555" "100"\n'
+            '    }\n'
+            '  }\n'
+            '}\n'
+        )
+        self.write(self.library / "libraryfolders.vdf", lib_vdf.encode("utf-8"))
+
+        int_save = self.write(self.library / "compatdata/999111/pfx/drive_c/users/steamuser/AppData/Roaming/MyGame/slot.dat", b"slot-progress")
+        card_marker = self.write(self.card_library / "compatdata/999111/pfx/system.reg", b"keep-card-copy")
+        offline_copy = self.write(self.library / "compatdata/555/pfx/system.reg", b"offline-protected")
+
+        plugin = main.Plugin()
+        with patch.object(main, "_state_dir", return_value=str(self.state)):
+            res1 = await plugin.toolbox_storage_overview()
+            self.assertEqual(res1["status"], "success", res1)
+            data1 = res1["data"]
+            self.assertTrue(any(lib.get("label") == "MissingSD" for lib in (data1.get("offline_libraries") or [])))
+            orphans_999 = [o for o in data1["orphaned_compatdata"] if str(o["appid"]) == "999111"]
+            self.assertEqual(len(orphans_999), 2)
+            # AppID 555 lives in MissingSD (offline library) -> must NOT appear as orphan candidate
+            self.assertFalse(any(str(o["appid"]) == "555" for o in data1["orphaned_compatdata"]))
+
+            int_item = next(o for o in orphans_999 if "card_lib" not in o["canonical_path"])
+            self.assertEqual(int_item["save_status"], "unidentified_saves")
+            self.assertTrue(int_item["keep_by_default"])
+
+            # Default legacy clean without explicit delete still leaves unrecognized saves untouched unless targeted
+            clean_res = await plugin.toolbox_storage_clean({
+                "targets": ["orphaned_compatdata"],
+                "orphan_items": [{
+                    "appid": "999111",
+                    "path": int_item["canonical_path"],
+                    "preview_token": int_item["preview_token"],
+                    "mode": "quarantine",
+                }],
+            })
+            self.assertEqual(clean_res["status"], "success", clean_res)
+            self.assertFalse(int_save.exists())
+            self.assertTrue(card_marker.exists())
+            self.assertEqual(card_marker.read_bytes(), b"keep-card-copy")
+            self.assertTrue(offline_copy.exists())
+
+            # Overview surfaces reversible quarantine item; restore brings slot.dat back identically across consecutive checks
+            res2 = await plugin.toolbox_storage_overview()
+            q_items = res2["data"].get("quarantine_items") or []
+            self.assertEqual(len(q_items), 1)
+            qid = q_items[0]["quarantine_id"]
+
+            restored = await plugin.toolbox_storage_quarantine_restore({"quarantine_id": qid})
+            self.assertEqual(restored["status"], "success", restored)
+            self.assertTrue(restored["data"]["restored"])
+            self.assertEqual(int_save.read_bytes(), b"slot-progress")
+            self.assertTrue(card_marker.exists())
+
+    async def test_a7_r01_mixed_build_blocks_destructive_plugin_callables(self):
+        plugin = main.Plugin()
+        with patch.object(main, "_state_dir", return_value=str(self.state)):
+            bi = await plugin.get_build_info({"frontend_version": "0.5.3", "frontend_build_id": "deadbeef1234"})
+            self.assertEqual(bi["status"], "success")
+            self.assertTrue(bi["data"]["mixed_build"])
+
+            for coro in (
+                plugin.toolbox_storage_clean({"targets": ["logs"]}),
+                plugin.toolbox_storage_quarantine_restore({"quarantine_id": "q1"}),
+                plugin.toolbox_save_snapshot_create({"game_id": "g1"}),
+                plugin.toolbox_save_snapshot_restore({"game_id": "g1", "snapshot_id": "s1"}),
+                plugin.uninstall_game({"game_id": "g1"}),
+                plugin.delete_archive({"file_path": "/tmp/a.zip"}),
+                plugin.cloud_save_download({"game_id": "g1"}),
+            ):
+                res = await coro
+                self.assertEqual(res["status"], "error", res)
+
+    async def test_a7_p0_s01_s02_s17_snapshot_isolation_and_running_block(self):
+        mgba = self.home / ".local/share/mgba/saves"
+        rom_a = self.write(self.home / "roms/Pokemon.gba", b"GBA-A")
+        rom_b = self.write(self.home / "roms/Zelda.gba", b"GBA-B")
+        sav_a = self.write(mgba / "Pokemon.sav", b"PKM-1")
+        sav_b = self.write(mgba / "Zelda.sav", b"ZLD-1")
+        self.games(
+            {"game_id": "gba_a", "title": "Pokemon", "platform": "gba", "game_type": "emulator_rom", "rom_path": str(rom_a)},
+            {"game_id": "gba_b", "title": "Zelda", "platform": "gba", "game_type": "emulator_rom", "rom_path": str(rom_b)},
+        )
+
+        plugin = main.Plugin()
+        with patch.object(main, "_state_dir", return_value=str(self.state)), \
+             patch.object(save_snapshots.SaveScanner, "load_manifest", new_callable=AsyncMock, return_value={}):
+            created = await plugin.toolbox_save_snapshot_create({"game_id": "gba_a", "label": "before-boss"})
+            self.assertEqual(created["status"], "success", created)
+            snap_id = created["data"]["snapshot_id"]
+
+            # Simulate player progressing in Zelda & Pokemon BEFORE opening restore preview (matches UI flow)
+            sav_a.write_bytes(b"PKM-2")
+            sav_b.write_bytes(b"ZLD-2")
+
+            preview = await plugin.toolbox_save_snapshot_preview({"game_id": "gba_a", "snapshot_id": snap_id})
+            self.assertEqual(preview["status"], "success", preview)
+            self.assertEqual(preview["data"]["scope"], "game")
+            self.assertEqual(preview["data"]["affected_games"], ["Pokemon"])
+
+            # S17: while running, both create & restore are blocked
+            with patch.object(plugin, "_library_game_running", new_callable=AsyncMock, return_value=True):
+                blk_c = await plugin.toolbox_save_snapshot_create({"game_id": "gba_a"})
+                blk_r = await plugin.toolbox_save_snapshot_restore({
+                    "game_id": "gba_a",
+                    "snapshot_id": snap_id,
+                    "expected_token": preview["data"]["preview_token"],
+                })
+                self.assertEqual(blk_c["status"], "error")
+                self.assertEqual(blk_r["status"], "error")
+                self.assertEqual(sav_a.read_bytes(), b"PKM-2")
+
+            # Once stopped, restoring Pokemon rolls back Pokemon ONLY and leaves Zelda intact across reload
+            restored = await plugin.toolbox_save_snapshot_restore({
+                "game_id": "gba_a",
+                "snapshot_id": snap_id,
+                "expected_token": preview["data"]["preview_token"],
+            })
+            self.assertEqual(restored["status"], "success", restored)
+            self.assertEqual(sav_a.read_bytes(), b"PKM-1")
+            self.assertEqual(sav_b.read_bytes(), b"ZLD-2")
+
+
 if __name__ == "__main__":
     unittest.main()

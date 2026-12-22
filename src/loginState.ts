@@ -92,6 +92,49 @@ type UseLoginStateOptions = {
   refreshOnVisible?: boolean;
 };
 
+export type AuthPromptContext = {
+  provider?: string;
+  sourceId?: string;
+  acquisition?: string;
+  loggedInTianyi?: boolean;
+  baiduAuthed?: boolean;
+  quarkConfigured?: boolean;
+};
+
+export type AuthRequirementResult = {
+  requiresAuth: boolean;
+  providerId: string;
+  providerLabel: string;
+  promptText: string;
+};
+
+/** 按当前使用的源与下载提供方判断是否真正需要网盘登录，不阻塞本地与免登录源 (V11) */
+export function resolveAuthRequirement(ctx: AuthPromptContext): AuthRequirementResult {
+  if (ctx.acquisition === "external" || ctx.sourceId === "steam" || ctx.sourceId === "flathub" || ctx.sourceId === "homebrew") {
+    return { requiresAuth: false, providerId: "", providerLabel: "", promptText: "" };
+  }
+  const provider = String(ctx.provider || "").trim().toLowerCase();
+  if (provider === "direct" || provider === "alist" || provider === "123pan" || provider === "ctfile" || provider === "local") {
+    return { requiresAuth: false, providerId: provider, providerLabel: "", promptText: "" };
+  }
+  if (provider === "baidu" || provider === "bd") {
+    return ctx.baiduAuthed
+      ? { requiresAuth: false, providerId: "baidu", providerLabel: "百度网盘", promptText: "" }
+      : { requiresAuth: true, providerId: "baidu", providerLabel: "百度网盘", promptText: "下载百度网盘分享需要先在设置中完成授权" };
+  }
+  if (provider === "quark" || provider === "qk") {
+    return ctx.quarkConfigured
+      ? { requiresAuth: false, providerId: "quark", providerLabel: "夸克网盘", promptText: "" }
+      : { requiresAuth: true, providerId: "quark", providerLabel: "夸克网盘", promptText: "下载夸克分享需要先在设置中填写夸克 Cookie" };
+  }
+  if (provider === "tianyi" || provider === "189" || provider === "t") {
+    return ctx.loggedInTianyi
+      ? { requiresAuth: false, providerId: "tianyi", providerLabel: "天翼云盘", promptText: "" }
+      : { requiresAuth: true, providerId: "tianyi", providerLabel: "天翼云盘", promptText: "下载天翼云盘资源需要先扫码登录天翼账号" };
+  }
+  return { requiresAuth: false, providerId: provider, providerLabel: "", promptText: "" };
+}
+
 export function useLoginState(options: UseLoginStateOptions = {}) {
   const { validateOnMount = true, refreshOnVisible = false } = options;
   const [login, setLogin] = useState<LoginState | null>(() => cachedLoginState);

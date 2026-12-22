@@ -50,6 +50,8 @@ class ShareFile:
     size_bytes: int
     is_directory: bool
     path: str = ""
+    remote_revision: str = ""
+    size_known: Optional[bool] = None
 
 
 @dataclass

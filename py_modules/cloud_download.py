@@ -28,6 +28,7 @@ class CloudFileTarget:
     name: str
     size_bytes: int
     rel_dir: str = ""
+    remote_revision: str = ""
 
 
 @dataclass
@@ -339,11 +340,11 @@ def _select_files(files, file_name, game_title, platform, openpath, *, unpacked=
                 for hint in (file_name, game_title) if hint
             ))
         ):
-            return [CloudFileTarget(f.file_id, f.name, f.size_bytes, "/".join(_entry_path(f)[:-1])) for f in files]
+            return [CloudFileTarget(f.file_id, f.name, f.size_bytes, "/".join(_entry_path(f)[:-1]), getattr(f, "remote_revision", "")) for f in files]
         if archives:
             files = archives
         elif unpacked or any(f.name.lower().endswith(".exe") or len(_entry_path(f)) > 1 for f in files):
-            return [CloudFileTarget(f.file_id, f.name, f.size_bytes, "/".join(_entry_path(f)[:-1])) for f in files]
+            return [CloudFileTarget(f.file_id, f.name, f.size_bytes, "/".join(_entry_path(f)[:-1]), getattr(f, "remote_revision", "")) for f in files]
 
     # match_files 将分卷和主文件归为一组，用启动目录和 exe 名匹配整组。
     matched = match_files(file_name or game_title, files, platform, openpath=openpath)
@@ -352,7 +353,7 @@ def _select_files(files, file_name, game_title, platform, openpath, *, unpacked=
     if not matched:
         names = "、".join(f.name[:40] for f in files[:5])
         raise LookupError(f"未找到匹配文件（目标：{file_name or game_title or openpath}，可用：{names}）")
-    return [CloudFileTarget(f.file_id, f.name, f.size_bytes) for f in matched]
+    return [CloudFileTarget(f.file_id, f.name, f.size_bytes, remote_revision=getattr(f, "remote_revision", "")) for f in matched]
 
 
 def _resolve_provider(
@@ -461,7 +462,7 @@ async def resolve_cloud_download_plan(
             selected = [f for f in await list_children(folder) if not f.is_directory]
         if not selected:
             raise LookupError(f"PS3: 文件夹 {folder.name} 内没有可下载文件")
-        targets = [CloudFileTarget(f.file_id, f.name, f.size_bytes)
+        targets = [CloudFileTarget(f.file_id, f.name, f.size_bytes, remote_revision=getattr(f, "remote_revision", ""))
                    for f in sorted(selected, key=lambda f: f.name.lower())]
     else:
         payload_files = [

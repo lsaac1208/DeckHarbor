@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 root = Path(__file__).resolve().parents[1]
-paths = subprocess.check_output(['git', 'ls-files', '-z'], cwd=root).decode().split('\0')
+paths = subprocess.check_output(['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], cwd=root).decode().split('\0')
 errors = []
 patterns = [rb'gh[pousr]_[A-Za-z0-9]{30,}', rb'github_pat_[A-Za-z0-9_]{30,}', rb'-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----']
 for name in filter(None, paths):
@@ -30,4 +30,4 @@ for name in filter(None, paths):
 if errors:
     print('\n'.join(errors))
     sys.exit(1)
-print('Tracked-file credential and runtime-state checks passed')
+print('Tracked and unignored file credential and runtime-state checks passed')

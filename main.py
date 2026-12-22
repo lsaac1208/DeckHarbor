@@ -465,49 +465,33 @@ def _tail_file(path: str, n: int) -> str:
         return result
 
 def _find_steam_userdata_dir() -> str:
-    """返回当前登录 Steam 用户的 userdata 目录。
+    """返回当前登录 Steam 用户的 userdata 目录。"""
+    from steam_shortcuts import find_active_steam_user_dir
 
-    处理 steamID64→AccountID 转换，含目录验证和回退扫描。
-    不依赖 Rust FFI — 直接读 loginusers.vdf（文本 VDF）。
-    """
     home = os.path.expanduser("~")
     steam_root = os.path.join(home, ".local", "share", "Steam")
     userdata_base = os.path.join(steam_root, "userdata")
+    info = find_active_steam_user_dir(steam_root, strict=False)
+    user_dir = str(info.get("user_dir") or "").strip()
+    return user_dir or userdata_base
 
-    # 1. 尝试从 loginusers.vdf 读取当前活跃用户（文本 VDF，非二进制）
-    login_path = os.path.join(steam_root, "config", "loginusers.vdf")
-    if os.path.isfile(login_path):
-        try:
-            content = open(login_path, "r", encoding="utf-8").read()
-            # 简单解析：找 mostrecent=1 的用户 ID（SteamID64, 17位数字）
-            import re
-            # 匹配块: "7656119XXXXXXXXXX" { ... "mostrecent" ... "1" ... }
-            pattern = r'"(\d{17})"\s*\{([^}]*)"mostrecent"\s*"1"'
-            m = re.search(pattern, content, re.DOTALL)
-            if m:
-                steamid64 = m.group(1)
-                acc_id = str(int(steamid64) - STEAM_ID64_BASE)
-                candidate = os.path.join(userdata_base, acc_id)
-                if os.path.isdir(candidate):
-                    return candidate
-        except Exception:
-            pass
 
-    # 2. 回退：扫描 userdata/ 找非 0 的子目录（按修改时间降序）
-    if os.path.isdir(userdata_base):
-        entries = []
-        for name in os.listdir(userdata_base):
-            if name in ("0", "anonymous"):
-                continue
-            p = os.path.join(userdata_base, name)
-            if os.path.isdir(p):
-                entries.append((os.path.getmtime(p), p))
-        if entries:
-            entries.sort(reverse=True)
-            return entries[0][1]
+_ORIG_FIND_STEAM_USERDATA_DIR = _find_steam_userdata_dir
 
-    # 3. 最终回退
-    return userdata_base
+
+def _resolve_steam_userdata_for_write() -> tuple[str, str]:
+    """写 shortcuts/compatdata 前解析活跃账号；存在多账号歧义时不猜测。"""
+    if _find_steam_userdata_dir is not _ORIG_FIND_STEAM_USERDATA_DIR:
+        resolved = _find_steam_userdata_dir()
+        return (resolved, "" if resolved else "userdata_not_found")
+    from steam_shortcuts import find_active_steam_user_dir
+
+    home = os.path.expanduser("~")
+    steam_root = os.path.join(home, ".local", "share", "Steam")
+    info = find_active_steam_user_dir(steam_root, strict=True)
+    if info.get("ambiguous") or not info.get("user_dir"):
+        return ("", str(info.get("reason") or "ambiguous_steam_accounts"))
+    return (str(info["user_dir"]), "")
 
 def _url_encode_rfc3986(s: str) -> str:
     """URL 编码（RFC 3986），保留安全字符"""
@@ -645,96 +629,30 @@ def _shortcut_display_name(shortcut: dict) -> str:
     return str(shortcut.get("AppName", "") or "").strip()
 
 
-def _resolve_shortcut_duplicates(shortcuts_path: str, exe_path: str, desired_title: str = "") -> dict | None:
-    """查找并收敛同一 exe 的 shortcut，返回首选条目。"""
-    if not shortcuts_path or not os.path.exists(shortcuts_path):
-        return None
+def _resolve_shortcut_duplicates(
+    shortcuts_path: str,
+    exe_path: str,
+    desired_title: str = "",
+    *,
+    launch_options: str = "",
+    game_id: str = "",
+    rom_path: str = "",
+    managed_appid: int = 0,
+    owned_appids: set[int] | None = None,
+) -> dict | None:
+    """查找并仅收敛同一程序/参数/工作目录/ROM 的插件归属重复快捷方式。"""
+    from installed_games import resolve_shortcut_duplicates
 
-    from vdf import binary_load
-
-    normalized_exe = _normalize_shortcut_path(exe_path)
-    if not normalized_exe:
-        return None
-
-    last_error = None
-    data = None
-    for attempt in range(3):
-        try:
-            with open(shortcuts_path, "rb") as fh:
-                data = binary_load(fh, raise_on_remaining=True)
-            break
-        except Exception as e:
-            last_error = e
-            if attempt < 2:
-                time.sleep(0.1)
-    if data is None:
-        raise last_error or RuntimeError("read shortcuts.vdf failed")
-
-    shortcuts = data.get("shortcuts", {})
-    matches: list[dict] = []
-    exe_basename = os.path.basename(normalized_exe).lower()
-    exe_stem = os.path.splitext(exe_basename)[0]
-    desired_title_lower = str(desired_title or "").strip().lower()
-    expected_start_dir = _normalize_shortcut_path(os.path.dirname(normalized_exe))
-
-    for key, shortcut in shortcuts.items():
-        if not isinstance(shortcut, dict):
-            continue
-        if _normalize_shortcut_path(shortcut.get("Exe", "")) != normalized_exe:
-            continue
-        app_name = _shortcut_display_name(shortcut)
-        app_name_lower = app_name.lower()
-        score = 0
-        if desired_title_lower and app_name_lower == desired_title_lower:
-            score += 50
-        if app_name and app_name_lower not in {exe_basename, exe_stem}:
-            score += 20
-        if _normalize_shortcut_path(shortcut.get("StartDir", "")) == expected_start_dir:
-            score += 10
-        matches.append({
-            "index": str(key),
-            "shortcut": shortcut,
-            "score": score,
-        })
-
-    if not matches:
-        return None
-
-    matches.sort(key=lambda item: (-int(item["score"]), int(item["index"]) if str(item["index"]).isdigit() else 10**9))
-    preferred = matches[0]
-    preferred_shortcut = preferred["shortcut"]
-    changed = False
-
-    if desired_title and _shortcut_display_name(preferred_shortcut) != desired_title:
-        preferred_shortcut["AppName"] = desired_title
-        changed = True
-
-    removed = 0
-    if len(matches) > 1:
-        keep_index = preferred["index"]
-        new_shortcuts = {}
-        next_index = 0
-        for key, shortcut in shortcuts.items():
-            if (
-                isinstance(shortcut, dict)
-                and _normalize_shortcut_path(shortcut.get("Exe", "")) == normalized_exe
-                and str(key) != keep_index
-            ):
-                removed += 1
-                continue
-            new_shortcuts[str(next_index)] = shortcut
-            next_index += 1
-        data["shortcuts"] = new_shortcuts
-        changed = True
-
-    if changed:
-        write_shortcuts(shortcuts_path, data)
-
-    return {
-        "appid": _shortcut_runtime_appid(preferred_shortcut),
-        "app_name": _shortcut_display_name(preferred_shortcut),
-        "duplicates_removed": removed,
-    }
+    return resolve_shortcut_duplicates(
+        shortcuts_path,
+        exe_path,
+        desired_title,
+        launch_options=launch_options,
+        game_id=game_id,
+        rom_path=rom_path,
+        managed_appid=managed_appid,
+        owned_appids=owned_appids,
+    )
 
 
 def _normalize_image_format(value: str) -> str:
@@ -950,39 +868,36 @@ def _set_shortcut_compat_tool(userdata_dir: str, app_id: int, compat_tool: str =
     return {"ok": True, "changed": True, "compat_tool": tool_name, "message": f"已设置兼容层: {tool_name}"}
 
 
-def _inject_pc_lsfg_prefix(shortcuts_path: str, appid: int) -> dict:
-    """为 PC 游戏快捷方式注入 LSFG 启动前缀（~/lsfg %command%）。
-
-    自动检测 lsfg-vk 是否已装（双路径）：
-      1) <home>/lsfg 启动脚本存在（decky-lsfg-vk 标准安装）
-      2) <home>/.local/lib/liblsfg-vk.so 层二进制存在（兜底）
-    home 优先用 DECKY_USER_HOME（与全项目一致），避免 Decky 进程 HOME 解析偏差。
-    返回 {"ok": bool, "injected": bool, "message": str}
-    """
+def _inject_pc_lsfg_prefix(shortcuts_path: str, appid: int, *, lsfg_enabled: bool | None = None) -> dict:
+    """为 PC 游戏快捷方式注入 LSFG 启动前缀（仅在开启且已安装时注入，绝不重复包装）(L08)。"""
+    if lsfg_enabled is False:
+        return {"ok": True, "injected": False, "message": "LSFG 开关已关闭，保留原启动参数"}
     home = os.environ.get("DECKY_USER_HOME", "") or os.path.expanduser("~")
     lsfg_script = os.path.join(home, "lsfg")
     lsfg_lib = os.path.join(home, ".local", "lib", "liblsfg-vk.so")
     if not (os.path.isfile(lsfg_script) or os.path.isfile(lsfg_lib)):
         return {"ok": False, "injected": False, "message": f"lsfg-vk 未检测到（{lsfg_script} / {lsfg_lib}），跳过 LSFG 注入"}
     try:
-        from crt_filter import lsfg_launch_prefix as _lsfg_prefix_pc
+        from installed_games import normalize_lsfg_launch_options
         from vdf import binary_load
         with open(shortcuts_path, "rb") as f:
             vdf_data = binary_load(f, raise_on_remaining=True)
         found = False
+        changed = False
         for _idx, _entry in vdf_data.get("shortcuts", {}).items():
             if isinstance(_entry, dict) and _shortcut_appid_matches(_entry, appid):
-                _prefix = _lsfg_prefix_pc("pc")
                 _cur = str(_entry.get("LaunchOptions") or "").strip()
-                if "lsfg" not in _cur:
-                    # 去重合并：保留已有选项（如 PROTON_LOG=1），前缀不覆盖
-                    _entry["LaunchOptions"] = (f"{_prefix} {_cur}").strip() if _cur else _prefix
+                _next = normalize_lsfg_launch_options(_cur, lsfg_enabled=True, has_lsfg=True, platform="pc")
+                if _next != _cur:
+                    _entry["LaunchOptions"] = _next
+                    changed = True
                 found = True
                 break
         if not found:
             return {"ok": False, "injected": False, "message": f"appid={appid} 未在 shortcuts.vdf 中找到"}
-        write_shortcuts(shortcuts_path, vdf_data)
-        return {"ok": True, "injected": True, "message": f"已注入 LSFG 前缀 appid={appid}"}
+        if changed:
+            write_shortcuts(shortcuts_path, vdf_data)
+        return {"ok": True, "injected": changed, "message": f"已规范化 LSFG 前缀 appid={appid}"}
     except Exception as e:
         return {"ok": False, "injected": False, "message": f"LSFG 注入失败: {e}"}
 
@@ -1159,6 +1074,18 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         self._login_refresh_generation = 0
         self._login_refresh_task: Optional[asyncio.Task] = None
         self._pending_artwork: dict = {}         # appid → {grid, hero, logo} => {data, format}
+        self._engine_health: dict = {
+            "status": "stopped",
+            "consecutive_failures": 0,
+            "last_success_at": 0.0,
+            "last_error": "",
+            "ready": False,
+        }
+        self._inflight_requests: dict[str, str] = {}
+        self._cancelled_requests: set[str] = set()
+        self._extract_procs: dict = {}
+        self._extract_cancelled: set[str] = set()
+        self._pump_task: Optional[asyncio.Task] = None
 
     def _start_background(self, coroutine) -> asyncio.Task | None:
         if self._unloading:
@@ -1316,7 +1243,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 on_start=self._gw_sync_start,
                 on_end=self._gw_sync_end,
                 interval=10.0,
-                on_observe=self._library_history().observe,
+                on_observe=self._on_game_observe,
             )
             self._start_background(self._gamewatch.start())
             decky.logger.info("gamewatch started (interval=10s)")
@@ -1365,33 +1292,59 @@ class Plugin(LibraryFeatures, CatalogFeatures):
     # ── 云存档自动同步：gamewatch 回调 ─────────────
 
     def _auto_sync_enabled(self) -> bool:
-        """自动同步开关（settings.cloud_save_auto_upload）。"""
+        """退出后自动上传开关（settings.cloud_save_auto_upload）。"""
         try:
             s = self._load_settings_dict()
             return bool(s.get("cloud_save_auto_upload", True))
         except Exception:
             return False
 
+    def _launch_sync_enabled(self) -> bool:
+        """启动前检查云端存档开关（settings.cloud_save_sync_on_launch）。"""
+        try:
+            s = self._load_settings_dict()
+            return bool(s.get("cloud_save_sync_on_launch", True))
+        except Exception:
+            return False
+
+    def _install_restore_enabled(self) -> bool:
+        """安装/重装完成后自动检查恢复开关（settings.cloud_save_auto_restore_on_install）。"""
+        try:
+            s = self._load_settings_dict()
+            return bool(s.get("cloud_save_auto_restore_on_install", False))
+        except Exception:
+            return False
+
+    def _on_game_observe(self, running_ids):
+        """观察到运行游戏列表更新时持久化历史；事件推送由 GameWatch._tick 统一处理 (L14)。"""
+        self._library_history().observe(running_ids)
+
     async def _gw_sync_start(self, game_id, appid, install_dir):
-        """游戏启动 → 云端存档比对（need_confirm 挂起）。"""
+        """外部 Steam 启动回调：进程已启动，仅检查并记录待确认状态，运行中绝不覆写文件 (S10)。"""
         if not getattr(self, "_ok", False):
             return
         try:
-            if not self._auto_sync_enabled():
+            if not self._launch_sync_enabled():
+                decky.logger.info("gamewatch start %s skipped (cloud_save_sync_on_launch disabled)", game_id)
                 return
-            r = await self.cloud_save_sync_on_launch({"appid": int(appid)})
+            r = await self.cloud_save_sync_on_launch({
+                "appid": int(appid),
+                "game_id": str(game_id or ""),
+                "source": "gamewatch",
+                "allow_live_overwrite": False,
+            })
             st = r.get("status") if isinstance(r, dict) else r
             import json as _j
-            decky.logger.info("gamewatch start %s -> %s data=%s", game_id, st, _j.dumps(r.get("data"), ensure_ascii=False)[:300])
-            # 通知前端（toast / 弹窗）
+            data_obj = r.get("data") if isinstance(r, dict) and isinstance(r.get("data"), dict) else {}
+            decky.logger.info("gamewatch start %s -> %s data=%s", game_id, st, _j.dumps(data_obj, ensure_ascii=False)[:300])
             try:
                 import decky as _d
                 if hasattr(_d, "emit_event"):
                     _d.emit_event(
                         "cloud_save_auto", phase="start", game_id=game_id,
-                        status=st,
-                        confirm_type=r.get("confirm_type", "") if isinstance(r, dict) else "",
-                        message=r.get("message", "") if isinstance(r, dict) else "",
+                        status=data_obj.get("status", st),
+                        confirm_type=data_obj.get("confirm_type", ""),
+                        message=data_obj.get("message", r.get("message", "") if isinstance(r, dict) else ""),
                     )
             except Exception as e:
                 decky.logger.info("emit_event start failed: %s", e)
@@ -1404,19 +1357,20 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             return
         try:
             if not self._auto_sync_enabled():
+                decky.logger.info("gamewatch end %s skipped (cloud_save_auto_upload disabled)", game_id)
                 return
-            r = await self.cloud_save_sync_on_exit({"appid": int(appid)})
+            r = await self.cloud_save_sync_on_exit({"appid": int(appid), "game_id": str(game_id or ""), "source": "gamewatch"})
             st = r.get("status") if isinstance(r, dict) else r
             import json as _j
-            decky.logger.info("gamewatch end %s -> %s data=%s", game_id, st, _j.dumps(r.get("data"), ensure_ascii=False)[:300])
-            # 通知前端（toast）
+            data_obj = r.get("data") if isinstance(r, dict) and isinstance(r.get("data"), dict) else {}
+            decky.logger.info("gamewatch end %s -> %s data=%s", game_id, st, _j.dumps(data_obj, ensure_ascii=False)[:300])
             try:
                 import decky as _d
                 if hasattr(_d, "emit_event"):
                     _d.emit_event(
                         "cloud_save_auto", phase="exit", game_id=game_id,
-                        status=st,
-                        message=r.get("message", "") if isinstance(r, dict) else "",
+                        status=data_obj.get("status", st),
+                        message=data_obj.get("message", r.get("message", "") if isinstance(r, dict) else ""),
                     )
             except Exception as e:
                 decky.logger.info("emit_event exit failed: %s", e)
@@ -2034,6 +1988,60 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             self._download_coordinator = coord
         return coord
 
+    def _ensure_task_runtime(self) -> None:
+        if not hasattr(self, "_engine_health") or not isinstance(self._engine_health, dict):
+            self._engine_health = {
+                "status": "healthy" if getattr(getattr(self, "_engine", None), "ready", False) else "stopped",
+                "consecutive_failures": 0,
+                "last_success_at": 0.0,
+                "last_error": "",
+                "ready": bool(getattr(getattr(self, "_engine", None), "ready", False)),
+            }
+        if not hasattr(self, "_inflight_requests") or not isinstance(self._inflight_requests, dict):
+            self._inflight_requests = {}
+        if not hasattr(self, "_cancelled_requests") or not isinstance(self._cancelled_requests, set):
+            self._cancelled_requests = set()
+        if not hasattr(self, "_extract_procs") or not isinstance(self._extract_procs, dict):
+            self._extract_procs = {}
+        if not hasattr(self, "_extract_cancelled") or not isinstance(self._extract_cancelled, set):
+            self._extract_cancelled = set()
+        if not hasattr(self, "_background_tasks") or not isinstance(self._background_tasks, set):
+            self._background_tasks = set()
+        if not hasattr(self, "_pending_artwork") or not isinstance(self._pending_artwork, dict):
+            self._pending_artwork = {}
+
+    def _record_engine_ok(self) -> None:
+        self._ensure_task_runtime()
+        self._engine_health.update({
+            "status": "healthy",
+            "consecutive_failures": 0,
+            "last_success_at": time.time(),
+            "last_error": "",
+            "ready": bool(getattr(getattr(self, "_engine", None), "ready", False)),
+        })
+
+    def _record_engine_failure(self, err: str) -> None:
+        self._ensure_task_runtime()
+        count = int(self._engine_health.get("consecutive_failures", 0) or 0) + 1
+        self._engine_health.update({
+            "status": "disconnected" if count >= 3 else "degraded",
+            "consecutive_failures": count,
+            "last_error": _sanitize_for_socket(str(err or "")),
+            "ready": bool(getattr(getattr(self, "_engine", None), "ready", False)),
+        })
+
+    def _get_engine_health(self) -> dict:
+        self._ensure_task_runtime()
+        eng = getattr(self, "_engine", None)
+        ready = bool(getattr(eng, "ready", False)) if eng is not None else False
+        health = dict(self._engine_health)
+        health["ready"] = ready
+        if not ready and health.get("status") == "healthy":
+            health["status"] = "stopped"
+        elif ready and health.get("status") == "stopped":
+            health["status"] = "healthy"
+        return health
+
     def _persist_downloads(self) -> None:
         store = getattr(self, "_download_store", None)
         if store is None:
@@ -2045,7 +2053,8 @@ class Plugin(LibraryFeatures, CatalogFeatures):
 
     @staticmethod
     def _task_response(task: dict) -> dict:
-        from download_queue import sanitize_task
+        from download_queue import sanitize_task, sync_task_lifecycle
+        sync_task_lifecycle(task)
         return sanitize_task(task)
 
     def _lookup_catalog_entry(self, game_id: str) -> dict:
@@ -2211,25 +2220,156 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                         if st == "paused":
                             paused_gids.update(gids)
                 await self._engine.start(active_gids, paused_gids=paused_gids)
+                self._record_engine_ok()
                 decky.logger.info("download engine (Python) ready")
         except Exception as e:
+            self._record_engine_failure(str(e))
             decky.logger.warning("download engine (Python) init failed: %s", e)
 
+        if not getattr(self, "_unloading", False) and hasattr(self, "_start_background"):
+            try:
+                self._pump_task = self._start_background(self._download_pump_loop())
+            except Exception:
+                self._pump_task = None
+
+    async def _download_pump_loop(self) -> None:
+        """后台独立推进所有未终态下载任务，脱离前端轮询保活 (B1/D11)。"""
+        last_wall = time.time()
+        last_mono = time.monotonic()
+        while not getattr(self, "_unloading", False):
+            wall_now = time.time()
+            mono_now = time.monotonic()
+            if (wall_now - last_wall) - (mono_now - last_mono) > 15.0:
+                decky.logger.info(
+                    "_download_pump_loop detected suspend/wake gap (%.1fs wall vs %.1fs monotonic)",
+                    wall_now - last_wall,
+                    mono_now - last_mono,
+                )
+            last_wall = wall_now
+            last_mono = mono_now
+            has_active = False
+            try:
+                active_ids: set[str] = set()
+                for tid in list(self._downloads.keys()):
+                    task = self._downloads.get(tid)
+                    if not isinstance(task, dict):
+                        continue
+                    st = str(task.get("status", "") or "").lower()
+                    ext_st = str(task.get("extract_status", "") or "").lower()
+                    imp_st = str(task.get("import_status", "") or "").lower()
+                    if st not in ("complete", "failed", "cancelled", "canceled") or (
+                        st == "complete" and ext_st not in ("complete", "failed", "cancelled")
+                    ) or (
+                        st == "complete" and ext_st == "complete" and imp_st not in ("done", "complete", "failed")
+                    ):
+                        active_ids.add(str(tid))
+                    if st in ("pending", "resolving", "downloading") or (
+                        st == "complete" and not ext_st
+                    ) or (
+                        st == "complete" and ext_st == "complete" and task.get("game_id") and not imp_st
+                    ):
+                        has_active = True
+                        await self._advance_task(tid)
+                coord = getattr(self, "_rolling_coordinator", None)
+                if coord is not None and hasattr(coord, "prune_locks"):
+                    coord.prune_locks(active_ids)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                decky.logger.debug("_download_pump_loop iteration note: %s", exc)
+            await asyncio.sleep(1.0 if has_active else 2.0)
+
     # ── 下载 callable ──────────────────────
+
+    async def download_preflight(self, payload=None):
+        """下载/安装前置预检：按实际卷估算下载、暂存、同盘峰值与可用空间，列举真实外置卡 (B2/D09/T04)。"""
+        from storage_advisor import estimate_install_space
+
+        data = payload if isinstance(payload, dict) else {}
+        game_id = str(data.get("game_id", "") or "").strip()
+        catalog_entry = self._lookup_catalog_entry(game_id)
+        settings = self._load_settings_dict() if hasattr(self, "_load_settings_dict") else {}
+
+        dl_dir = str(data.get("download_path") or "").strip() or (self._get_dl_dir() if hasattr(self, "_get_dl_dir") else settings.get("download_path", ""))
+        inst_dir = str(data.get("install_path") or "").strip() or (self._install_base() if hasattr(self, "_install_base") else settings.get("install_path", dl_dir))
+
+        raw_dl_size = data.get("file_size", catalog_entry.get("size_bytes", 0))
+        try:
+            dl_bytes = int(raw_dl_size or 0)
+        except (TypeError, ValueError):
+            dl_bytes = 0
+
+        raw_inst_size = data.get("install_size_bytes", catalog_entry.get("install_size_bytes", 0))
+        try:
+            inst_bytes = int(raw_inst_size or 0)
+        except (TypeError, ValueError):
+            inst_bytes = 0
+
+        from install_pipeline import needs_extraction, normalize_platform
+        plat = normalize_platform(str(data.get("platform") or catalog_entry.get("platform") or ""))
+        fname = str(data.get("file_name") or catalog_entry.get("file_name") or "")
+        has_archives = bool(data.get("has_archives", needs_extraction(fname, plat) if fname else (plat == "pc")))
+
+        space = estimate_install_space(
+            dl_dir,
+            inst_dir,
+            download_bytes=dl_bytes if dl_bytes > 0 else None,
+            install_bytes=inst_bytes if inst_bytes > 0 else None,
+            has_archives=has_archives,
+        )
+        mounts_res = await self.list_media_mounts()
+        all_mounts = list((mounts_res.get("data") or {}).get("mounts") or []) if isinstance(mounts_res, dict) else []
+        removable = [m for m in all_mounts if m.get("is_removable") is True and m.get("mounted") is not False]
+        return _ok({
+            **space,
+            "mounts": all_mounts,
+            "removable_mounts": removable,
+        })
 
     async def download_start(self, payload=None, share_url: str = "", file_id: str = "",
                              file_name: str = "", file_size: int = 0, game_id: str = "",
                              game_title: str = "", access_code: str = "",
-                             openpath: str = "", platform: str = ""):
-        share_url = str(payload.get("share_url", share_url) if isinstance(payload, dict) else str(share_url or ""))
-        file_id = str(payload.get("file_id", file_id) if isinstance(payload, dict) else str(file_id or ""))
-        file_name = str(payload.get("file_name", file_name) if isinstance(payload, dict) else str(file_name or ""))
-        file_size = int(payload.get("file_size", file_size) if isinstance(payload, dict) else (file_size or 0))
-        game_id = str(payload.get("game_id", game_id) if isinstance(payload, dict) else str(game_id or ""))
-        game_title = str(payload.get("game_title", game_title) if isinstance(payload, dict) else str(game_title or ""))
-        access_code = str(payload.get("access_code", access_code) if isinstance(payload, dict) else str(access_code or ""))
-        openpath = str(payload.get("openpath", openpath) if isinstance(payload, dict) else str(openpath or "")).strip()
-        platform = str(payload.get("platform", platform) if isinstance(payload, dict) else str(platform or "")).strip()
+                             openpath: str = "", platform: str = "",
+                             request_id: str = ""):
+        self._ensure_task_runtime()
+        data_p = payload if isinstance(payload, dict) else {}
+        share_url = str(data_p.get("share_url", share_url) or "")
+        file_id = str(data_p.get("file_id", file_id) or "")
+        file_name = str(data_p.get("file_name", file_name) or "")
+        file_size = int(data_p.get("file_size", file_size) or 0)
+        game_id = str(data_p.get("game_id", game_id) or "")
+        game_title = str(data_p.get("game_title", game_title) or "")
+        access_code = str(data_p.get("access_code", access_code) or "")
+        openpath = str(data_p.get("openpath", openpath) or "").strip()
+        platform = str(data_p.get("platform", platform) or "").strip()
+        request_id = str(data_p.get("request_id", request_id) or "").strip()
+        custom_dl_path = str(data_p.get("download_path", "") or "").strip()
+        custom_inst_path = str(data_p.get("install_path", "") or "").strip()
+
+        params = (data_p, share_url, file_id, file_name, file_size, game_id, game_title,
+                  access_code, openpath, platform, request_id, custom_dl_path, custom_inst_path)
+        if not request_id:
+            return await self._download_start_once(*params)
+        # Reserve before any await. A disconnected caller must not cancel another caller's transfer.
+        if not hasattr(self, "_starting"):
+            self._starting = {}
+        work = self._starting.get(request_id)
+        if work is None:
+            work = asyncio.create_task(self._download_start_once(*params))
+            self._starting[request_id] = work
+            work.add_done_callback(lambda done: self._starting.pop(request_id, None))
+        return await asyncio.shield(work)
+
+    async def _download_start_once(self, data_p, share_url, file_id, file_name, file_size, game_id,
+                                   game_title, access_code, openpath, platform, request_id,
+                                   custom_dl_path, custom_inst_path):
+        payload = data_p
+        if request_id and request_id in self._cancelled_requests:
+            return _err("下载请求已取消")
+        if request_id:
+            prev_tid = self._inflight_requests.get(request_id)
+            if prev_tid and prev_tid in self._downloads:
+                return _ok(self._task_response(self._downloads[prev_tid]))
 
         catalog_entry = self._lookup_catalog_entry(game_id)
         if not openpath:
@@ -2263,8 +2403,9 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 break
 
         if is_multi_disc and disc_variants:
-            download_dir = self._get_dl_dir()
-            os.makedirs(download_dir, exist_ok=True)
+            dl_root = custom_dl_path or self._get_dl_dir()
+            if mount_err := self._validate_target_dir_mount(dl_root, "download_path"):
+                return _err(mount_err)
 
             all_disc_names: list[str] = []
             missing_variant_names = False
@@ -2283,7 +2424,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
 
             from cloud.models import CloudProviderId
             from cloud_download import configured_alist_url, detect_provider_id, format_cloud_error, resolve_provider_credential
-            from download_queue import build_file_items, target_disk_path
+            from download_queue import build_file_items, target_disk_path, task_isolated_dir
 
             provider_id = None
             try:
@@ -2348,17 +2489,46 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                               len(matched_discs), len(all_disc_names), total_size)
 
             if self._engine and self._engine.ready:
+                if request_id and request_id in self._cancelled_requests:
+                    return _err("下载请求已取消")
+                from storage_advisor import validate_storage_mount_path, estimate_install_space
+                vol_id = str(validate_storage_mount_path(dl_root).get("volume_id", "") or "")
+                inst_root_check = custom_inst_path or (self._install_base() if hasattr(self, "_install_base") else dl_root)
+                space_check = estimate_install_space(
+                    dl_root,
+                    inst_root_check,
+                    download_bytes=total_size if total_size > 0 else None,
+                    install_bytes=None,
+                    has_archives=True,
+                )
+                if not space_check["sufficient"] and "download_space_insufficient" in space_check["warnings"]:
+                    return _err("下载磁盘可用空间不足，无法启动下载")
+
+                task_id = uuid.uuid4().hex[:12]
+                download_dir = task_isolated_dir(
+                    dl_root,
+                    task_id=task_id,
+                    game_id=game_id,
+                    provider=provider_id.value,
+                    share_id=resolved.share_id,
+                )
+                os.makedirs(download_dir, exist_ok=True)
                 file_items = build_file_items(
                     matched_discs,
                     provider_id=provider_id.value,
                     share_id=resolved.share_id,
                     share_url=share_url,
                     access_code=access_code or getattr(resolved, "access_code", "") or "",
+                    download_dir=download_dir,
+                    owner_task_id=task_id,
                 )
+                for it in file_items:
+                    if vol_id:
+                        it["target_volume_id"] = vol_id
                 primary_dir, primary_name = target_disk_path(download_dir, file_items[0])
-                task_id = uuid.uuid4().hex[:12]
                 task = {
-                    "task_id": task_id, "gids": [], "gid": "",
+                    "task_id": task_id, "owner_task_id": task_id, "request_id": request_id,
+                    "target_volume_id": vol_id, "gids": [], "gid": "",
                     "game_id": game_id, "game_title": game_title,
                     "game_title_en": title_en,
                     "platform": platform or self._get_platform_for_game(game_id),
@@ -2372,10 +2542,13 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     "archive_password": disc_pwd,
                     "multi_disc": True, "disc_variant_index": 0,
                     "download_dir": download_dir,
+                    "install_root_override": custom_inst_path,
                     "file_path": os.path.join(primary_dir, primary_name) if dl_names else "",
                     "file_items": file_items,
                     "cover_url": cover_url,
                 }
+                if request_id:
+                    self._inflight_requests[request_id] = task_id
                 try:
                     await self._get_download_coordinator().start_task(
                         task,
@@ -2383,7 +2556,22 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                         self._link_fetcher_for_task(task),
                         download_dir,
                     )
+                    if request_id and request_id in self._cancelled_requests:
+                        for gid_c in list(task.get("gids") or []):
+                            try:
+                                await self._engine.rpc.remove(gid_c)
+                            except Exception:
+                                pass
+                        return _err("下载请求已取消")
+                    self._record_engine_ok()
                 except Exception as e:
+                    self._record_engine_failure(str(e))
+                    try:
+                        for r_dir, _d, _f in os.walk(download_dir, topdown=False):
+                            if not os.listdir(r_dir):
+                                os.rmdir(r_dir)
+                    except OSError:
+                        pass
                     decky.logger.error("download_start: multi-disc start failed (%s): %s", type(e).__name__, _sanitize_for_socket(str(e)))
                     return _err(format_cloud_error(e, provider_id))
 
@@ -2398,7 +2586,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         provider_id = None
         try:
             from cloud_download import configured_alist_url, detect_provider_id, format_cloud_error, resolve_cloud_download_plan
-            from download_queue import build_file_items, target_disk_path
+            from download_queue import build_file_items, target_disk_path, task_isolated_dir
             from install_pipeline import classify_game, needs_extraction, normalize_platform
 
             alist_url = configured_alist_url(self._session_mgr)
@@ -2430,12 +2618,31 @@ class Plugin(LibraryFeatures, CatalogFeatures):
 
             # Python 引擎（优先，asyncio 适配 Decky 环境 + 滚动派发/直链自动刷新）
             if self._engine and self._engine.ready:
+                if request_id and request_id in self._cancelled_requests:
+                    return _err("下载请求已取消")
+                from storage_advisor import validate_storage_mount_path, estimate_install_space
+
                 has_rel_dir = any(bool(f.rel_dir) for f in dl_files)
                 has_archives = any(needs_extraction(f.name, plat) for f in dl_files)
                 has_unpacked_exe = any(str(f.name or "").lower().endswith(".exe") for f in dl_files)
+                task_id = uuid.uuid4().hex[:12]
                 created_custom_dir = False
+                dl_root_base = custom_dl_path or self._get_dl_dir()
+                inst_root_base = custom_inst_path or (self._install_base() if hasattr(self, "_install_base") else dl_root_base)
+
                 if game_type == "pc" and (has_rel_dir or has_unpacked_exe or not has_archives):
-                    install_root = self._install_base() if hasattr(self, "_install_base") else self._get_dl_dir()
+                    install_root = inst_root_base
+                    if mount_err := self._validate_target_dir_mount(install_root, "install_path"):
+                        return _err(mount_err)
+                    space_check = estimate_install_space(
+                        install_root,
+                        install_root,
+                        download_bytes=total_size if total_size > 0 else None,
+                        install_bytes=None,
+                        has_archives=False,
+                    )
+                    if not space_check["sufficient"] and ("download_space_insufficient" in space_check["warnings"] or "install_space_insufficient" in space_check["warnings"]):
+                        return _err("安装磁盘可用空间不足，无法启动下载")
                     os.makedirs(install_root, exist_ok=True)
                     safe_gid_hint = _safe_path_component(game_id, fallback="game")
                     base_dir_name = _safe_path_component(title_en or game_title or safe_gid_hint, fallback=f"pc-{safe_gid_hint}")
@@ -2448,21 +2655,49 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                         download_dir = candidate_dir
                         created_custom_dir = True
                 else:
-                    download_dir = self._get_dl_dir()
+                    dl_root = dl_root_base
+                    if mount_err := self._validate_target_dir_mount(dl_root, "download_path"):
+                        return _err(mount_err)
+                    space_check = estimate_install_space(
+                        dl_root,
+                        inst_root_base,
+                        download_bytes=total_size if total_size > 0 else None,
+                        install_bytes=int(catalog_entry.get("install_size_bytes") or 0) or None,
+                        has_archives=bool(has_archives),
+                    )
+                    if not space_check["sufficient"] and ("download_space_insufficient" in space_check["warnings"] or "same_volume_peak_insufficient" in space_check["warnings"]):
+                        return _err("目标磁盘可用空间不足，无法启动下载")
+                    download_dir = task_isolated_dir(
+                        dl_root,
+                        task_id=task_id,
+                        game_id=game_id,
+                        provider=plan.provider_id.value,
+                        share_id=plan.share_id,
+                    )
                     os.makedirs(download_dir, exist_ok=True)
+                    created_custom_dir = True
 
+                target_vol_id = str(validate_storage_mount_path(download_dir).get("volume_id", "") or "")
                 file_items = build_file_items(
                     dl_files,
                     provider_id=plan.provider_id.value,
                     share_id=plan.share_id,
                     share_url=plan.share_url,
                     access_code=plan.access_code,
+                    download_dir=download_dir,
+                    owner_task_id=task_id,
                 )
+                for it in file_items:
+                    if target_vol_id:
+                        it["target_volume_id"] = target_vol_id
                 primary_dir, primary_name = target_disk_path(download_dir, file_items[0])
 
-                task_id = uuid.uuid4().hex[:12]
                 task = {
                     "task_id": task_id,
+                    "owner_task_id": task_id,
+                    "request_id": request_id,
+                    "target_volume_id": target_vol_id,
+                    "install_root_override": custom_inst_path,
                     "gids": [],
                     "gid": "",
                     "game_id": game_id,
@@ -2491,6 +2726,8 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     "file_items": file_items,
                     "cover_url": cover_url,
                 }
+                if request_id:
+                    self._inflight_requests[request_id] = task_id
                 try:
                     await self._get_download_coordinator().start_task(
                         task,
@@ -2498,7 +2735,16 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                         self._link_fetcher_for_task(task),
                         download_dir,
                     )
+                    if request_id and request_id in self._cancelled_requests:
+                        for gid_c in list(task.get("gids") or []):
+                            try:
+                                await self._engine.rpc.remove(gid_c)
+                            except Exception:
+                                pass
+                        return _err("下载请求已取消")
+                    self._record_engine_ok()
                 except Exception:
+                    self._record_engine_failure("start_task failed")
                     if created_custom_dir and os.path.isdir(download_dir):
                         try:
                             for r_dir, _d, _f in os.walk(download_dir, topdown=False):
@@ -2583,18 +2829,63 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             except Exception:
                 return _err(str(e))
 
-    async def download_poll(self, payload=None, task_id: str = ""):
-        task_id = str(payload.get("task_id", task_id) if isinstance(payload, dict) else str(task_id or ""))
-        if not task_id or task_id not in self._downloads:
-            return _err("任务不存在")
-        task = self._downloads[task_id]
+    @staticmethod
+    def _is_engine_transport_error(exc: Exception) -> bool:
+        if isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError, OSError)):
+            return True
+        msg = str(exc or "").lower()
+        return any(tok in msg for tok in (
+            "connection refused",
+            "cannot connect",
+            "timed out",
+            "timeout",
+            "server disconnected",
+            "clientconnectorerror",
+            "下载引擎",
+            "查询下载状态失败",
+        ))
+
+    @staticmethod
+    def _compute_dir_bytes(path: str) -> int:
+        if not path or not os.path.isdir(path):
+            return 0
+        total = 0
+        try:
+            for r_dir, _dirs, files in os.walk(path):
+                for name in files:
+                    fp = os.path.join(r_dir, name)
+                    try:
+                        if not os.path.islink(fp):
+                            total += os.path.getsize(fp)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total
+
+    async def _advance_task(self, task_id: str) -> dict | None:
+        """推进单个任务状态机（供后台循环与 download_poll 共用）(B1/D08/D11/D12)。"""
+        from download_queue import sync_task_lifecycle, verify_completed_file_sizes
+
+        self._ensure_task_runtime()
+        task = self._downloads.get(task_id)
+        if not task:
+            return None
 
         # ── 滚动队列引擎（支持直链自动刷新 + 分批派发）──
-        if task.get("file_items") and self._engine and self._engine.ready:
+        if task.get("file_items"):
+            if not (self._engine and self._engine.ready):
+                if str(task.get("status", "") or "").lower() in ("pending", "resolving", "downloading"):
+                    self._record_engine_failure("下载引擎未就绪")
+                sync_task_lifecycle(task)
+                return task
+
             dl_dir = str(task.get("download_dir") or "").strip() or os.path.dirname(task.get("file_path") or "") or self._get_dl_dir()
             prev_sig = (
                 task.get("status"),
                 task.get("extract_status"),
+                task.get("import_status"),
+                task.get("error_category"),
                 tuple(task.get("gids") or ()),
                 tuple(
                     (it.get("status"), it.get("gid"), it.get("refresh_attempts"))
@@ -2608,14 +2899,47 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     self._link_fetcher_for_task(task),
                     dl_dir,
                 )
+                poll_err = str(task.get("error", "") or "")
+                if poll_err and str(task.get("status", "")).lower() != "failed" and self._is_engine_transport_error(RuntimeError(poll_err)):
+                    self._record_engine_failure(poll_err)
+                else:
+                    self._record_engine_ok()
             except Exception as e:
-                task["error"] = str(e)
-                return _ok(self._task_response(task))
+                if self._is_engine_transport_error(e):
+                    self._record_engine_failure(str(e))
+                if str(task.get("status", "")).lower() != "failed":
+                    task["error"] = str(e)
+                sync_task_lifecycle(task)
+                return task
 
             if handled:
+                if task.get("status") == "complete":
+                    # D08: 仅对实盘存在的文件复核可信长度（Mock 无落盘不阻塞排队）
+                    existing_items = []
+                    for it in (task.get("file_items") or ()):
+                        if not isinstance(it, dict):
+                            continue
+                        dp = str(it.get("disk_path", "") or "").strip()
+                        if dp and os.path.isfile(dp):
+                            existing_items.append(it)
+                    if existing_items:
+                        ver = verify_completed_file_sizes({"file_items": existing_items}, dl_dir)
+                        if not ver.get("ok"):
+                            mm = (ver.get("mismatches") or [{}])[0]
+                            task["status"] = "failed"
+                            task["error_category"] = "size_mismatch"
+                            task["first_failed_file"] = str(mm.get("name", "") or "")
+                            task["error"] = (
+                                f"文件 {mm.get('name', '')} 实收长度 ({mm.get('actual', 0)}) "
+                                f"与预期长度 ({mm.get('expected', 0)}) 不符，请校验或重下"
+                            )
+                            sync_task_lifecycle(task, bump_revision=True)
+                            self._persist_downloads()
+                            return task
+
                 if task.get("status") == "complete" and not task.get("extract_task_id") and not task.get("extract_status"):
                     task["extract_status"] = "queued"
-                    self._start_background(self._delayed_extract(task_id, task))
+                    self._start_background(self._delayed_extract(task_id, task, task.get("extract_generation", 0)))
                 elif (
                     task.get("status") == "complete"
                     and task.get("extract_status") == "complete"
@@ -2625,9 +2949,12 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     task["import_status"] = "discovering"
                     self._persist_downloads()
                     self._start_background(self._auto_import_after_extract(task_id, task))
+                sync_task_lifecycle(task)
                 next_sig = (
                     task.get("status"),
                     task.get("extract_status"),
+                    task.get("import_status"),
+                    task.get("error_category"),
                     tuple(task.get("gids") or ()),
                     tuple(
                         (it.get("status"), it.get("gid"), it.get("refresh_attempts"))
@@ -2636,7 +2963,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 )
                 if next_sig != prev_sig:
                     self._persist_downloads()
-                return _ok(self._task_response(task))
+                return task
 
         # ── 解压进度（_auto_extract 已用 asyncio 子进程，进度由后台协程直接写入 task）──
 
@@ -2673,6 +3000,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     elif st != "complete":
                         all_complete = False
 
+                self._record_engine_ok()
                 if total_size > 0:
                     task["total"] = total_size
                     task["progress"] = round(total_completed * 100.0 / total_size, 1)
@@ -2685,18 +3013,24 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     # 等 1 秒确保文件刷盘，再触发解压
                     if not task.get("extract_task_id") and not task.get("extract_status"):
                         task["extract_status"] = "queued"
-                        self._start_background(self._delayed_extract(task_id, task))
+                        self._start_background(self._delayed_extract(task_id, task, task.get("extract_generation", 0)))
+                    sync_task_lifecycle(task, bump_revision=True)
                     self._persist_downloads()
                 elif any_failed:
                     task["status"] = "failed"
                     task["error"] = "; ".join(e for e in errors if e) or "下载失败"
+                    sync_task_lifecycle(task, bump_revision=True)
                     self._persist_downloads()
                 elif task.get("status") != "paused":
                     task["status"] = "downloading"
-                return _ok(self._task_response(task))
+                    sync_task_lifecycle(task)
+                return task
             except Exception as e:
-                task["error"] = str(e)
-                return _ok(self._task_response(task))
+                if self._is_engine_transport_error(e):
+                    self._record_engine_failure(str(e))
+                task["error"] = _sanitize_for_socket(str(e))
+                sync_task_lifecycle(task)
+                return task
 
         # Rust 引擎（回退）— 只处理 Rust 下载，不阻挡 Python 引擎
         rust_handled = False
@@ -2746,14 +3080,19 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 except Exception:
                     pass
             if rust_handled:
-                return _ok(self._task_response(task))
+                sync_task_lifecycle(task)
+                return task
 
         # Python 回退
         gid = task.get("gid", "")
         if not gid or not self._engine or not self._engine.ready:
-            return _ok(self._task_response(task))
+            if gid and not (self._engine and self._engine.ready):
+                self._record_engine_failure("下载引擎未就绪")
+            sync_task_lifecycle(task)
+            return task
         try:
             status = await self._engine.rpc.tell_status(gid)
+            self._record_engine_ok()
             total = int(status.get("totalLength", 0) or 0)
             completed = int(status.get("completedLength", 0) or 0)
             speed = int(status.get("downloadSpeed", 0) or 0)
@@ -2777,8 +3116,22 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             elif aria_status in ("active", "waiting"):
                 task["status"] = "downloading"
         except Exception as e:
+            if self._is_engine_transport_error(e):
+                self._record_engine_failure(str(e))
             task["error"] = _sanitize_for_socket(str(e))
-        return _ok(self._task_response(task))
+        sync_task_lifecycle(task)
+        return task
+
+    async def download_poll(self, payload=None, task_id: str = ""):
+        task_id = str(payload.get("task_id", task_id) if isinstance(payload, dict) else str(task_id or ""))
+        if not task_id or task_id not in self._downloads:
+            return _err("任务不存在")
+        task = await self._advance_task(task_id)
+        if not task:
+            return _err("任务不存在")
+        resp = self._task_response(task)
+        resp["engine_health"] = self._get_engine_health()
+        return _ok(resp)
 
     async def _auto_import_after_extract(self, task_id: str, task: dict):
         """解压完成后自动导入 Steam（后台异步）— 支持 PC / 模拟器本体 / ROM"""
@@ -2949,7 +3302,12 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             launch_opts = emulator_launch_options(platform, emu_appimage, rom_path)
             decky.logger.info("_auto_import: ROM import emu=%s rom=%s launch=%s", emu_appimage, rom_path, launch_opts)
 
-            userdata_dir = _find_steam_userdata_dir()
+            userdata_dir, userdata_err = _resolve_steam_userdata_for_write()
+            if not userdata_dir:
+                decky.logger.error("_auto_import: ROM ambiguous or missing Steam userdata (%s)", userdata_err)
+                task["import_status"] = "failed"
+                task["import_error"] = "检测到多个 Steam 账号或账号未就绪，已暂停写入快捷方式，请先确认目标账号"
+                return
             steam_id = os.path.basename(userdata_dir)
             shortcuts_path = os.path.join(userdata_dir, "config", "shortcuts.vdf")
 
@@ -2964,13 +3322,73 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             }
 
             try:
-                # 前端 AddShortcut 会创建快捷方式并回传 appid
+                from installed_games import reconcile_shortcut_import
+
+                pre_existing_ids: list[int] = []
+                if os.path.isfile(shortcuts_path):
+                    try:
+                        from vdf import binary_load
+                        with open(shortcuts_path, "rb") as _sfh:
+                            _sdata = binary_load(_sfh, raise_on_remaining=True)
+                        for _sc in (_sdata.get("shortcuts") or {}).values():
+                            if isinstance(_sc, dict) and _sc.get("appid"):
+                                pre_existing_ids.append(int(_sc["appid"]) & 0xFFFFFFFF)
+                    except Exception:
+                        pass
+
+                intent = dict(task.get("import_intent") or {}) if isinstance(task.get("import_intent"), dict) else {}
+                rec_res = reconcile_shortcut_import(
+                    shortcuts_path,
+                    exe_path=emu_appimage,
+                    start_dir=os.path.dirname(emu_appimage),
+                    launch_options=launch_opts,
+                    rom_path=rom_path,
+                    game_id=str(game_id or ""),
+                    desired_title=game_title,
+                    pre_existing_appids=intent.get("pre_existing_appids") if intent else None,
+                    assigned_appid=int(task.get("steam_appid") or intent.get("assigned_appid") or 0),
+                )
+                if rec_res.get("status") == "ambiguous":
+                    task["import_status"] = "awaiting_verification"
+                    task["shortcut_candidates"] = rec_res.get("candidates") or []
+                    task["import_error"] = "发现多个匹配的 Steam 入口，请核对后选择绑定"
+                    self._persist_downloads()
+                    return
+                if rec_res.get("status") == "matched" and int(rec_res.get("appid") or 0):
+                    recovered_appid = int(rec_res["appid"])
+                    task["steam_appid"] = recovered_appid
+                    task["steam_exe"] = emu_appimage
+                    task["game_title"] = game_title
+                    task["launch_options"] = launch_opts
+                    task["start_dir"] = os.path.dirname(emu_appimage)
+                    task["rom_path"] = rom_path
+                    if intent:
+                        intent["assigned_appid"] = recovered_appid
+                        task["import_intent"] = intent
+                    self._persist_downloads()
+                    await self.steam_finish_import({"task_id": task_id, "appid": recovered_appid})
+                    return
+
+                # 写入创建意图再交由前端 AddShortcut，确保中断恢复有凭可依 (B6)
+                task["import_intent"] = {
+                    "account_dir": userdata_dir,
+                    "account_id": steam_id,
+                    "game_id": str(game_id or ""),
+                    "game_title": game_title,
+                    "steam_exe": emu_appimage,
+                    "start_dir": os.path.dirname(emu_appimage),
+                    "launch_options": launch_opts,
+                    "rom_path": rom_path,
+                    "pre_existing_appids": intent.get("pre_existing_appids") or pre_existing_ids,
+                    "created_at": intent.get("created_at") or time.time(),
+                }
                 task["import_status"] = "need_shortcut"
                 task["steam_exe"] = emu_appimage
                 task["game_title"] = game_title
                 task["launch_options"] = launch_opts
                 task["start_dir"] = os.path.dirname(emu_appimage)
                 task["rom_path"] = rom_path
+                self._persist_downloads()
                 decky.logger.info("_auto_import: ROM need_shortcut exe=%s title=%s", emu_appimage, game_title)
                 return
 
@@ -3134,53 +3552,127 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 decky.logger.info("_auto_import: emulator copied to %s, exe=%s", emu_install_dir, exe_path)
 
             # Step 2: 先检查是否已存在对应 shortcut，避免重复导入
-            userdata_dir = _find_steam_userdata_dir()
+            userdata_dir, userdata_err = _resolve_steam_userdata_for_write()
+            if not userdata_dir:
+                decky.logger.error("_auto_import: ambiguous or missing Steam userdata (%s)", userdata_err)
+                task["import_status"] = "failed"
+                task["import_error"] = "检测到多个 Steam 账号或账号未就绪，已暂停写入快捷方式，请先确认目标账号"
+                return
+            if not self._import_account_matches(task, userdata_dir):
+                task.update(import_status="failed", import_error="请切回安装时的 Steam 账号后继续")
+                return
             shortcuts_path = os.path.join(userdata_dir, "config", "shortcuts.vdf")
             steam_id = os.path.basename(userdata_dir)
             decky.logger.info("_auto_import: userdata_dir=%s", userdata_dir)
 
-            appid = None
-            try:
-                existing = _resolve_shortcut_duplicates(shortcuts_path, exe_path, game_title)
-                if existing:
-                    appid = int(existing.get("appid", 0) or 0)
-                    removed = int(existing.get("duplicates_removed", 0) or 0)
-                    decky.logger.info(
-                        "_auto_import: reusing existing shortcut appid=%s removed_duplicates=%s",
-                        appid,
-                        removed,
-                    )
-            except Exception as e:
-                decky.logger.warning("_auto_import: existing shortcut lookup failed: %s", e)
+            from installed_games import normalize_lsfg_launch_options, reconcile_shortcut_import
 
-            # 前端 AddShortcut 会创建快捷方式并回传 appid
+            _st_cfg = self._load_settings_dict() if hasattr(self, "_load_settings_dict") else {}
+            _lsfg_enabled = bool(_st_cfg.get("lsfg_enabled", True))
+            _home_cfg = os.environ.get("DECKY_USER_HOME", "") or os.path.expanduser("~")
+            _has_lsfg = os.path.isfile(os.path.join(_home_cfg, "lsfg")) or os.path.isfile(os.path.join(_home_cfg, ".local", "lib", "liblsfg-vk.so"))
+
+            # Step 2: 对照 import_intent 与现存 shortcut 统一核对归属 (B6/L04/L06)
+            appid = None
+            intent = dict(task.get("import_intent") or {}) if isinstance(task.get("import_intent"), dict) else {}
+            pre_existing_ids: list[int] = list(intent.get("pre_existing_appids") or [])
+            if not pre_existing_ids and os.path.isfile(shortcuts_path):
+                try:
+                    from vdf import binary_load
+                    with open(shortcuts_path, "rb") as _sfh:
+                        _sdata = binary_load(_sfh, raise_on_remaining=True)
+                    for _sc in (_sdata.get("shortcuts") or {}).values():
+                        if isinstance(_sc, dict) and _sc.get("appid"):
+                            pre_existing_ids.append(int(_sc["appid"]) & 0xFFFFFFFF)
+                except Exception:
+                    pass
+
+            if intent or task.get("steam_appid"):
+                rec = reconcile_shortcut_import(
+                    shortcuts_path,
+                    exe_path=exe_path,
+                    start_dir=os.path.dirname(exe_path),
+                    launch_options=str(task.get("launch_options", "") or ""),
+                    rom_path=str(task.get("rom_path", "") or ""),
+                    game_id=str(game_id or ""),
+                    desired_title=game_title,
+                    pre_existing_appids=pre_existing_ids,
+                    assigned_appid=int(task.get("steam_appid") or intent.get("assigned_appid") or 0),
+                )
+                if rec.get("status") == "ambiguous":
+                    task["import_status"] = "awaiting_verification"
+                    task["shortcut_candidates"] = rec.get("candidates") or []
+                    task["import_error"] = "发现多个可能的 Steam 入口，请核对后选择，未做自动覆盖"
+                    self._persist_downloads()
+                    return
+                if rec.get("status") == "matched" and int(rec.get("appid") or 0):
+                    appid = int(rec["appid"])
+
             if not appid:
-                task["import_status"] = "need_shortcut"
+                try:
+                    existing = _resolve_shortcut_duplicates(
+                        shortcuts_path,
+                        exe_path,
+                        game_title,
+                        launch_options=str(task.get("launch_options", "") or ""),
+                        game_id=str(game_id or ""),
+                        rom_path=str(task.get("rom_path", "") or ""),
+                        managed_appid=int(task.get("steam_appid", 0) or 0),
+                    )
+                    if existing:
+                        appid = int(existing.get("appid", 0) or 0)
+                        removed = int(existing.get("duplicates_removed", 0) or 0)
+                        decky.logger.info(
+                            "_auto_import: reusing existing shortcut appid=%s removed_duplicates=%s",
+                            appid,
+                            removed,
+                        )
+                except Exception as e:
+                    decky.logger.warning("_auto_import: existing shortcut lookup failed: %s", e)
+
+            # 前端 AddShortcut 会创建快捷方式并回传 appid：写创建意图后即刻落盘
+            if not appid:
+                launch_opts_pc = str(task.get("launch_options", "") or "")
+                if game_type == "pc":
+                    launch_opts_pc = normalize_lsfg_launch_options(
+                        launch_opts_pc,
+                        lsfg_enabled=_lsfg_enabled,
+                        has_lsfg=_has_lsfg,
+                        platform="pc",
+                    )
                 task["steam_exe"] = exe_path
                 task["game_title"] = game_title
                 task["start_dir"] = os.path.dirname(exe_path)
-                # LSFG：PC 游戏在 AddShortcut 时就带上启动前缀
-                # （Steam 创建快捷方式即含 LaunchOptions，避免后续直接写 vdf 被 Steam 内存覆盖）
-                if game_type == "pc":
-                    try:
-                        _st = self._load_settings_dict()
-                        _home = os.environ.get("DECKY_USER_HOME", "") or os.path.expanduser("~")
-                        _has_lsfg = os.path.isfile(os.path.join(_home, "lsfg")) or os.path.isfile(os.path.join(_home, ".local", "lib", "liblsfg-vk.so"))
-                        if bool(_st.get("lsfg_enabled", True)) and _has_lsfg:
-                            task["launch_options"] = "~/lsfg %command%"
-                            decky.logger.info("_auto_import: PC LSFG prefix set in launch_options for %s", game_title)
-                    except Exception as _e:
-                        decky.logger.warning("_auto_import: LSFG launch_options setup failed: %s", _e)
+                task["launch_options"] = launch_opts_pc
+                task["import_intent"] = {
+                    "account_dir": userdata_dir,
+                    "account_id": steam_id,
+                    "game_id": str(game_id or ""),
+                    "game_title": game_title,
+                    "steam_exe": exe_path,
+                    "start_dir": os.path.dirname(exe_path),
+                    "launch_options": launch_opts_pc,
+                    "rom_path": str(task.get("rom_path", "") or ""),
+                    "pre_existing_appids": pre_existing_ids,
+                    "assigned_appid": 0,
+                    "created_at": intent.get("created_at") or time.time(),
+                }
+                task["import_status"] = "need_shortcut"
+                self._persist_downloads()
                 decky.logger.info("_auto_import: PC need_shortcut exe=%s title=%s", exe_path, game_title)
                 return
 
-            # 已有快捷方式（appid 已存在）：直接走后续配置
+            # 已有快捷方式（appid 已存在）：直接走后续配置并保留意图里的 assigned_appid
             task["steam_appid"] = appid
             task["steam_exe"] = exe_path
             task["game_title"] = game_title
+            task["start_dir"] = os.path.dirname(exe_path)
+            task["steam_imported"] = True
+            if intent or pre_existing_ids:
+                intent["assigned_appid"] = appid
+                task["import_intent"] = intent
 
             # PC 游戏挂 Proton Experimental 兼容层；模拟器游戏不挂（原生 Linux 模拟器）
-            # 修复：用 classify_game 结果判定（catalog platform 可能为空，回退 pc 正确）
             is_pc = (game_type == "pc")
             decky.logger.info("_auto_import: compat decision platform=%r is_pc=%s appid=%s",
                               platform, is_pc, appid)
@@ -3193,6 +3685,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     DEFAULT_SHORTCUT_COMPAT_TOOL,
                 )
                 task["compat_tool"] = DEFAULT_SHORTCUT_COMPAT_TOOL
+                task["compat_ok"] = bool(compat_result.get("ok"))
                 if compat_result.get("ok"):
                     decky.logger.info(
                         "_auto_import: compat tool set ok appid=%s tool=%s changed=%s",
@@ -3209,16 +3702,23 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             else:
                 decky.logger.info("_auto_import: skip compat tool for platform=%s", platform)
 
-            # LSFG：PC 游戏自动注入帧生成启动前缀（检测到 ~/lsfg 已安装）
+            # LSFG：严格受 lsfg_enabled 开关与实装检测控制，不覆盖原参数 (L08)
             if is_pc:
-                _lsfg_r = _inject_pc_lsfg_prefix(shortcuts_path, appid)
+                _lsfg_r = _inject_pc_lsfg_prefix(shortcuts_path, appid, lsfg_enabled=_lsfg_enabled)
                 decky.logger.info("_auto_import: LSFG inject ok=%s msg=%s", _lsfg_r.get("injected"), _lsfg_r.get("message"))
             decky.logger.info("_auto_import: appid=%s title=%s", appid, game_title)
 
-            # 模拟器工具：清理旧重复条目 + 设 QT_QPA_PLATFORM=wayland 防闪退
+            # 模拟器工具：清理同配置重复条目 + 设 QT_QPA_PLATFORM=wayland 防闪退
             if is_emulator_tool:
                 try:
-                    _resolve_shortcut_duplicates(shortcuts_path, exe_path, game_title)
+                    _resolve_shortcut_duplicates(
+                        shortcuts_path,
+                        exe_path,
+                        game_title,
+                        launch_options=str(task.get("launch_options", "") or ""),
+                        game_id=str(game_id or ""),
+                        managed_appid=int(appid or 0),
+                    )
                 except Exception as e:
                     decky.logger.warning("_auto_import: dedup failed: %s", e)
                 try:
@@ -3261,9 +3761,11 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 return normalize_platform(str(item.get("platform", "") or ""))
         return ""
 
-    async def _delayed_extract(self, task_id: str, task: dict):
+    async def _delayed_extract(self, task_id: str, task: dict, generation=0):
         """等 1 秒确保 aria2 文件刷盘后再解压。"""
         await asyncio.sleep(1)
+        if generation != task.get("extract_generation", 0) or task_id in self._extract_cancelled:
+            return
         await self._auto_extract(task_id, task)
 
     async def _auto_extract(self, task_id: str, task: dict):
@@ -3274,26 +3776,143 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             task["extract_error"] = f"安装准备或解压失败：{e}"
             decky.logger.exception("_auto_extract failed: %s", task_id)
 
-    async def _auto_extract_impl(self, task_id: str, task: dict):
-        """下载完成后自动触发解压（后台异步）— 使用 7zz 子进程 + asyncio 实时进度"""
-        if self._downloads.get(task_id) is not task:
-            return
+    async def _run_7zz_command(
+        self,
+        seven_zip: str,
+        cmd_args: list[str],
+        *,
+        task_id: str = "",
+        archive_path: str = "",
+        free_bytes: Optional[int] = None,
+        on_progress=None,
+        stall_timeout_sec: float = 180.0,
+    ) -> dict:
+        """并行读取 7zz stdout/stderr 的有界环缓冲、监控无进展并分类真实错误 (D03/D04)。"""
+        from install_pipeline import BoundedOutputTail, classify_extract_error
+
+        self._ensure_task_runtime()
+        proc = await asyncio.create_subprocess_exec(
+            *cmd_args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        if task_id:
+            self._extract_procs[task_id] = proc
+
+        out_tail = BoundedOutputTail()
+        err_tail = BoundedOutputTail()
+        last_activity = [time.monotonic()]
+        stalled = [False]
+
+        async def _terminate_proc(target_proc) -> None:
+            if getattr(target_proc, "returncode", None) is not None:
+                return
+            term = getattr(target_proc, "terminate", None)
+            if callable(term):
+                try:
+                    term()
+                except ProcessLookupError:
+                    pass
+                await asyncio.sleep(0.3)
+            if getattr(target_proc, "returncode", None) is None:
+                kill = getattr(target_proc, "kill", None)
+                if callable(kill):
+                    try:
+                        kill()
+                    except ProcessLookupError:
+                        pass
+
+        async def _read_stream(stream, tail: BoundedOutputTail, *, parse_pct: bool = False) -> None:
+            if stream is None:
+                return
+            pct_buf = ""
+            while True:
+                try:
+                    chunk = await stream.read(4096)
+                except Exception:
+                    break
+                if not chunk:
+                    break
+                last_activity[0] = time.monotonic()
+                text = chunk.decode("utf-8", errors="replace") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
+                tail.append(text)
+                if parse_pct and on_progress is not None:
+                    pct_buf = (pct_buf + text)[-4096:]
+                    pcts = re.findall(r"(\d{1,3})\s*%", pct_buf)
+                    if pcts:
+                        try:
+                            on_progress(float(pcts[-1]))
+                        except Exception:
+                            pass
+
+        async def _watchdog() -> None:
+            if not stall_timeout_sec or float(stall_timeout_sec) <= 0:
+                return
+            while getattr(proc, "returncode", None) is None:
+                await asyncio.sleep(min(1.0, max(0.05, float(stall_timeout_sec) / 4.0)))
+                if getattr(proc, "returncode", None) is not None:
+                    break
+                if task_id and task_id in self._extract_cancelled:
+                    await _terminate_proc(proc)
+                    break
+                if (time.monotonic() - last_activity[0]) > float(stall_timeout_sec):
+                    stalled[0] = True
+                    await _terminate_proc(proc)
+                    break
+
+        readers = asyncio.gather(
+            _read_stream(getattr(proc, "stdout", None), out_tail, parse_pct=True),
+            _read_stream(getattr(proc, "stderr", None), err_tail, parse_pct=False),
+            return_exceptions=True,
+        )
+        wd_task = asyncio.create_task(_watchdog())
+        try:
+            await proc.wait()
+            try:
+                await asyncio.wait_for(readers, timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
+        except asyncio.CancelledError:
+            await _terminate_proc(proc)
+            raise
+        finally:
+            if not wd_task.done():
+                wd_task.cancel()
+                try:
+                    await wd_task
+                except asyncio.CancelledError:
+                    pass
+            if task_id:
+                self._extract_procs.pop(task_id, None)
+
+        combined = "\n".join(part for part in (out_tail.text(), err_tail.text()) if part).strip()
+        rc = int(getattr(proc, "returncode", -1) if getattr(proc, "returncode", None) is not None else -1)
+        cancelled_flag = bool(task_id and task_id in self._extract_cancelled)
+        if rc == 0 and not cancelled_flag and not stalled[0]:
+            return {"ok": True, "returncode": 0, "output": combined, "classification": None}
+
+        cls = classify_extract_error(
+            combined,
+            rc,
+            archive_path,
+            free_bytes=free_bytes,
+            stalled=stalled[0],
+            cancelled=cancelled_flag,
+        )
+        return {"ok": False, "returncode": rc, "output": combined, "classification": cls}
+
+    def _collect_task_archive_files(self, task: dict) -> tuple[list[str], list[str], list[str], str, bool]:
+        """收集任务磁盘文件与需解压主归档清单，返回 (disk_paths, all_archive_paths, main_archives, download_dir, is_unpacked_pc)。"""
+        from install_pipeline import classify_game, needs_extraction, _split_archive_base as _pipeline_split_base
+        from download_queue import target_disk_path
+
         file_names = task.get("file_names", []) or []
-        if not file_names:
-            task["extract_status"] = "failed"
-            task["extract_error"] = "下载任务缺少文件列表"
-            return
-
-        from install_pipeline import classify_game, needs_extraction, is_rom, _split_archive_base as _pipeline_split_base
-
         game_id = str(task.get("game_id", ""))
         platform = str(task.get("platform", "") or "").strip().lower() or self._get_platform_for_game(game_id)
-
         download_dir = str(task.get("download_dir") or "").strip() or os.path.dirname(task.get("file_path") or "") or self._get_dl_dir()
         file_items = task.get("file_items") or []
         disk_paths: list[str] = []
         if file_items:
-            from download_queue import target_disk_path
             for it in file_items:
                 d_dir, b_name = target_disk_path(download_dir, it)
                 disk_paths.append(os.path.join(d_dir, b_name))
@@ -3304,16 +3923,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             classify_game(game_id, platform, str(task.get("file_name", ""))) == "pc"
             and any(os.path.basename(p).lower().endswith(".exe") for p in disk_paths)
         )
-
-        missing = [os.path.relpath(p, download_dir) for p in disk_paths if not os.path.isfile(p)]
-        if missing:
-            task["extract_status"] = "failed"
-            task["extract_error"] = "下载文件不存在：" + ", ".join(missing)
-            self._persist_downloads()
-            return
-
-        # 收集所有需要解压的归档文件（多盘/分卷可能有多个），并记录全部待清理归档路径
-        archive_files = []
+        archive_files: list[str] = []
         if not is_unpacked_pc:
             for fpath in disk_paths:
                 fname = os.path.basename(fpath)
@@ -3321,41 +3931,99 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     archive_files.append(fpath)
         all_archive_paths = list(archive_files)
 
-        # 分卷去重：只保留主归档（.zip/.7z/.rar）或首卷（.part1.rar / .001），跳过从属分卷
-        # 7zz 解压主归档/首卷时会自动发现同目录下的其余分卷文件
         if len(archive_files) >= 2:
             archive_names = {os.path.basename(af): af for af in archive_files}
-            main_archives = []
+            main_archives: list[str] = []
             numbered_groups: dict[str, list[tuple[int, str, str]]] = {}
             for af in archive_files:
                 fname = os.path.basename(af)
                 base = _pipeline_split_base(fname)
                 if not base:
-                    # 不是分卷 → 保留
                     main_archives.append(af)
                 else:
-                    # 是分卷 → 检查主归档是否在列表中
-                    # 主归档可能是 base.zip (for .z01), base.7z (for .7z.001), base.rar (for .r01), base (for .001)
-                    main_candidates = [
-                        base + ".zip", base + ".7z", base + ".rar",
-                        base,  # .001 无扩展名分卷的主文件
-                    ]
+                    main_candidates = [base + ".zip", base + ".7z", base + ".rar", base]
                     is_part = any(mc in archive_names and mc != fname for mc in main_candidates)
                     if is_part:
                         decky.logger.info("_auto_extract: skipping split part %s (main archive present)", fname)
                     else:
-                        # 无单独主归档的连续分卷（如 PS3CH002.part1.rar..part8.rar / xxx.7z.001..004）
-                        # 每组仅保留编号最小的首卷，避免重复对 part2/part3 执行 7zz 导致解压失败
                         m_num = re.search(r'(?:\.part(\d+)\.(?:rar|7z|zip)|\.(\d{2,4})|\.[rz](\d{2,4}))$', fname, re.I)
                         part_no = int(next((g for g in m_num.groups() if g), "999999")) if m_num else 999999
                         numbered_groups.setdefault(base.lower(), []).append((part_no, fname.lower(), af))
             for _gbase, _parts in numbered_groups.items():
                 _parts.sort(key=lambda item: (item[0], item[1]))
                 main_archives.append(_parts[0][2])
-                for _, _skip_name, _ in _parts[1:]:
-                    decky.logger.info("_auto_extract: skipping split volume %s (first volume %s selected)",
-                                      _skip_name, os.path.basename(_parts[0][2]))
             archive_files = main_archives
+        return disk_paths, all_archive_paths, archive_files, download_dir, is_unpacked_pc
+
+    async def _auto_extract_impl(self, task_id: str, task: dict):
+        """下载完成后在任务专属暂存区校验与解压，通过后才原子提交到安装目录 (B4/B5)。"""
+        from download_queue import sync_task_lifecycle, verify_completed_file_sizes
+        from install_pipeline import compute_multi_archive_progress, _split_archive_base as _pipeline_split_base
+        import shutil
+
+        self._ensure_task_runtime()
+        generation = task.get("extract_generation", 0)
+
+        def obsolete():
+            return (task_id in self._extract_cancelled or self._downloads.get(task_id) is not task
+                    or task.get("extract_generation", 0) != generation)
+
+        if obsolete():
+            return
+        file_names = task.get("file_names", []) or []
+        if not file_names:
+            task["extract_status"] = "failed"
+            task["error_category"] = "missing_files"
+            task["extract_error"] = "下载任务缺少文件列表"
+            sync_task_lifecycle(task, bump_revision=True)
+            return
+
+        disk_paths, all_archive_paths, archive_files, download_dir, is_unpacked_pc = self._collect_task_archive_files(task)
+        game_id = str(task.get("game_id", ""))
+        platform = str(task.get("platform", "") or "").strip().lower() or self._get_platform_for_game(game_id)
+
+        missing = [os.path.relpath(p, download_dir) for p in disk_paths if not os.path.isfile(p)]
+        if missing:
+            task["extract_status"] = "failed"
+            task["error_category"] = "missing_volume" if any(_pipeline_split_base(m) for m in missing) else "missing_files"
+            task["first_failed_file"] = missing[0]
+            task["extract_error"] = "下载文件不存在：" + ", ".join(missing)
+            sync_task_lifecycle(task, bump_revision=True)
+            self._persist_downloads()
+            return
+
+        # D08: 解压前强校验实收文件字节长度
+        if task.get("file_items"):
+            size_check = verify_completed_file_sizes(task, download_dir)
+            if not size_check.get("ok"):
+                mm = (size_check.get("mismatches") or [{}])[0]
+                task["extract_status"] = "failed"
+                task["error_category"] = "size_mismatch"
+                task["first_failed_file"] = str(mm.get("name", "") or "")
+                task["extract_error"] = (
+                    f"安装前校验未通过：{mm.get('name', '')} 实收 {mm.get('actual', 0)} 字节，"
+                    f"与预期 {mm.get('expected', 0)} 字节不符"
+                )
+                sync_task_lifecycle(task, bump_revision=True)
+                self._persist_downloads()
+                return
+
+        # D04: 分卷缺失前置检查（仅有 .z01/.part2.rar/.002 却缺少首卷或主归档）
+        if len(archive_files) == 1:
+            only_name = os.path.basename(archive_files[0])
+            split_base = _pipeline_split_base(only_name)
+            if split_base and (
+                re.search(r"\.z\d{2,4}$", only_name, re.I)
+                or re.search(r"\.part([2-9]\d*|\d{2,})\.(?:rar|7z|zip)$", only_name, re.I)
+                or re.search(r"\.(?!001$)\d{3,4}$", only_name)
+            ):
+                task["extract_status"] = "failed"
+                task["error_category"] = "missing_volume"
+                task["first_failed_file"] = only_name
+                task["extract_error"] = f"分卷缺失或缺少首卷，无法解压（{only_name}）"
+                sync_task_lifecycle(task, bump_revision=True)
+                self._persist_downloads()
+                return
 
         # 非归档文件（ROM / 未打包 PC / 直接 AppImage）→ 跳过解压，标记完成并禁止后续当压缩包删除
         if not archive_files:
@@ -3365,6 +4033,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             task["extract_progress"] = 100
             task["has_extracted_archives"] = False
             task["extracted_archive_paths"] = []
+            task["staging_bytes"] = 0
             first_file = disk_paths[0] if disk_paths else (os.path.join(download_dir, file_names[0]) if file_names else "")
             task["extract_output"] = download_dir
             if first_file and os.path.isfile(first_file):
@@ -3372,6 +4041,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             _should_import = bool(task.get("game_id") and not task.get("import_status"))
             if _should_import:
                 task["import_status"] = "discovering"
+            sync_task_lifecycle(task, bump_revision=True)
             self._persist_downloads()
             if _should_import:
                 self._start_background(self._auto_import_after_extract(task_id, task))
@@ -3382,25 +4052,38 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         seven_zip = os.path.join(plugin_dir, "defaults", "bin", "7zz")
         if not os.path.isfile(seven_zip):
             task["extract_status"] = "failed"
+            task["error_category"] = "missing_7zz"
             task["extract_error"] = "缺少 7zz 解压程序，请重新安装插件"
+            sync_task_lifecycle(task, bump_revision=True)
             return
 
-        extract_root = self._install_base()
-        out_dir = os.path.join(extract_root, _build_extract_dir_name(task, archive_files[0]))
-        import shutil
+        extract_root = str(task.get("install_root_override") or "").strip() or self._install_base()
+        if mount_err := self._validate_target_dir_mount(extract_root, "install_path"):
+            task["extract_status"] = "failed"
+            task["error_category"] = "unmounted_storage"
+            task["extract_error"] = mount_err
+            sync_task_lifecycle(task, bump_revision=True)
+            self._persist_downloads()
+            return
 
         os.makedirs(extract_root, exist_ok=True)
-        if os.path.exists(out_dir):
-            out_dir = tempfile.mkdtemp(prefix=os.path.basename(out_dir) + "-", dir=extract_root)
-        else:
-            os.makedirs(out_dir)
+        # D05: 固定任务暂存目录，重跑前清空该任务旧暂存残留，确保连续失败不倍增磁盘占用
+        staging_dir = os.path.join(extract_root, ".staging", _safe_path_component(task_id, fallback="task"))
+        if os.path.exists(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        os.makedirs(staging_dir, exist_ok=True)
 
         task["has_extracted_archives"] = True
         task["extracted_archive_paths"] = all_archive_paths
         task["extract_status"] = "running"
-        task["extract_progress"] = 0
-        task["extract_output"] = out_dir
+        task["extract_progress"] = 0.0
+        task["staging_dir"] = staging_dir
+        task["staging_bytes"] = 0
+        task["extract_output"] = staging_dir
         task["extract_task_id"] = task_id
+        task["error_category"] = ""
+        task["first_failed_file"] = ""
+        task["archive_total"] = len(archive_files)
 
         catalog_entry = self._lookup_catalog_entry(game_id)
         notes_text = str(catalog_entry.get("notes") or catalog_entry.get("note") or "").strip()
@@ -3413,102 +4096,125 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         ]
         passwords_to_try = list(dict.fromkeys(raw_passwords))
 
+        archive_sizes = [os.path.getsize(af) if os.path.isfile(af) else 0 for af in archive_files]
         all_extracted = True
-        last_error = ""
+        last_cls = {"category": "extract_failed", "message": "解压失败", "first_failed_file": "", "retry_passwords": False}
+        stall_timeout = float(task.get("_stall_timeout_sec") or 180.0)
 
-        # 逐个解压所有归档到同一目录
-        for af in archive_files:
-            decky.logger.info("_auto_extract: extracting %s -> %s", af, out_dir)
+        # 逐个解压所有归档到暂存目录（单调汇总进度，非密码故障不盲试多密码）
+        for af_idx, af in enumerate(archive_files):
+            if obsolete():
+                all_extracted = False
+                last_cls = {
+                    "category": "cancelled",
+                    "message": f"解压已安全取消（{os.path.basename(af)}）",
+                    "first_failed_file": os.path.basename(af),
+                    "retry_passwords": False,
+                }
+                break
+
+            task["archive_index"] = af_idx + 1
+            task["archive_name"] = os.path.basename(af)
+            task["extract_file"] = os.path.basename(af)
+            sync_task_lifecycle(task)
+            decky.logger.info("_auto_extract: extracting %d/%d %s -> %s", af_idx + 1, len(archive_files), af, staging_dir)
+
+            try:
+                free_now = int(shutil.disk_usage(extract_root).free)
+            except OSError:
+                free_now = None
+
             extracted = False
-            saw_wrong_pwd = False
             for pwd in passwords_to_try:
+                if obsolete():
+                    last_cls = {
+                        "category": "cancelled",
+                        "message": f"解压已安全取消（{os.path.basename(af)}）",
+                        "first_failed_file": os.path.basename(af),
+                        "retry_passwords": False,
+                    }
+                    break
+                cmd_args = [seven_zip, "x", f"-p{pwd}", af, f"-o{staging_dir}", "-bsp1", "-y", "-aoa", "-sccUTF-8"]
+
+                def _on_pct(cur_pct: float) -> None:
+                    if obsolete():
+                        return
+                    prev = float(task.get("extract_progress") or 0.0)
+                    task["extract_progress"] = compute_multi_archive_progress(archive_sizes, af_idx, cur_pct, prev)
+
                 try:
-                    cmd_args = [seven_zip, "x", f"-p{pwd}", af, f"-o{out_dir}",
-                                "-bsp1", "-y", "-aoa", "-sccUTF-8"]
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-
-                    async def _read_progress(p):
-                        import re
-                        buf = b""; lp = 0.0
-                        while True:
-                            try: chunk = await p.stdout.read(4096)
-                            except Exception: break
-                            if not chunk: break
-                            buf += chunk
-                            pcts = re.findall(r'(\d{1,3})\s*%', buf.decode("utf-8", errors="replace"))
-                            if pcts:
-                                try: lp = float(pcts[-1]); task["extract_progress"] = min(99.0, lp)
-                                except: pass
-                            if len(buf) > 65536: buf = buf[-32768:]
-                        return lp
-
-                    async def _read_stderr(p):
-                        stderr = getattr(p, "stderr", None)
-                        if not stderr:
-                            return ""
-                        try:
-                            raw = await asyncio.wait_for(stderr.read(8192), timeout=3.0)
-                            return raw.decode("utf-8", errors="replace")
-                        except Exception:
-                            return ""
-
-                    pt = asyncio.create_task(_read_progress(proc))
-                    st = asyncio.create_task(_read_stderr(proc))
-                    try:
-                        await proc.wait()
-                        try:
-                            await asyncio.wait_for(pt, timeout=5)
-                        except asyncio.TimeoutError:
-                            pass
-                        err_out = await st
-                    except asyncio.CancelledError:
-                        if proc.returncode is None:
-                            try:
-                                proc.kill()
-                            except ProcessLookupError:
-                                pass
-                        raise
-                    finally:
-                        if not pt.done():
-                            pt.cancel()
-                        if not st.done():
-                            st.cancel()
-
-                    if proc.returncode == 0:
-                        extracted = True
-                        decky.logger.info("_auto_extract: done %s", af)
-                        break
-                    else:
-                        if "wrong password" in err_out.lower():
-                            saw_wrong_pwd = True
-                            last_error = f"压缩包解压密码错误或缺失，请核对游戏备注或清理后重试（{os.path.basename(af)}）"
-                        elif not saw_wrong_pwd:
-                            last_error = f"7zz exit code {proc.returncode} for {af}"
-                        decky.logger.warning("_auto_extract: password retry (rc=%d) for %s", proc.returncode, af)
+                    run_res = await self._run_7zz_command(
+                        seven_zip,
+                        cmd_args,
+                        task_id=task_id,
+                        archive_path=af,
+                        free_bytes=free_now,
+                        on_progress=_on_pct,
+                        stall_timeout_sec=stall_timeout,
+                    )
                 except FileNotFoundError:
-                    last_error = "7zz not found"; break
-                except Exception as e:
-                    last_error = str(e); break
+                    last_cls = {"category": "missing_7zz", "message": "缺少 7zz 解压程序", "first_failed_file": "", "retry_passwords": False}
+                    break
+                except Exception as exc:
+                    last_cls = {"category": "extract_failed", "message": f"解压异常：{exc}", "first_failed_file": os.path.basename(af), "retry_passwords": False}
+                    break
+
+                if run_res["ok"]:
+                    extracted = True
+                    _on_pct(100.0)
+                    decky.logger.info("_auto_extract: done %s", af)
+                    break
+
+                last_cls = run_res["classification"] or last_cls
+                if not last_cls.get("retry_passwords"):
+                    decky.logger.warning("_auto_extract: non-password failure (%s) for %s, stopping password retries",
+                                         last_cls.get("category"), af)
+                    break
+                decky.logger.warning("_auto_extract: password retry (%s) for %s", last_cls.get("category"), af)
+
             if not extracted:
                 all_extracted = False
-                decky.logger.error("_auto_extract: failed %s: %s", af, last_error)
+                decky.logger.error("_auto_extract: failed %s: %s", af, last_cls.get("message"))
+                break
 
+        if obsolete():
+            return
         if not all_extracted:
             task["extract_status"] = "failed"
-            task["extract_error"] = f"解压失败: {last_error}"
+            task["error_category"] = str(last_cls.get("category", "extract_failed"))
+            task["failed_archive"] = os.path.basename(af)
+            task["first_failed_file"] = str(last_cls.get("first_failed_file", "") or "")
+            task["extract_error"] = str(last_cls.get("message", "解压失败"))
+            task["staging_bytes"] = self._compute_dir_bytes(staging_dir)
+            sync_task_lifecycle(task, bump_revision=True)
             self._persist_downloads()
             return
 
+        # 原子提交：保留同目录下既有历史游戏目录（不覆盖），将暂存目录提交到最终目录
+        final_out_dir = os.path.join(extract_root, _build_extract_dir_name(task, archive_files[0]))
+        if os.path.exists(final_out_dir):
+            final_out_dir = tempfile.mkdtemp(prefix=os.path.basename(final_out_dir) + "-", dir=extract_root)
+            try:
+                os.rmdir(final_out_dir)
+            except OSError:
+                pass
+        shutil.move(staging_dir, final_out_dir)
+
+        task["extract_output"] = final_out_dir
+        task["staging_dir"] = ""
+        task["staging_bytes"] = 0
+        task["error_category"] = ""
+        task["first_failed_file"] = ""
         task["extract_progress"] = 100.0
         task["extract_status"] = "complete"
-        decky.logger.info("_auto_extract: all %d archives extracted", len(archive_files))
+        decky.logger.info("_auto_extract: all %d archives committed to %s", len(archive_files), final_out_dir)
 
         # 触发 Steam 导入（PC 游戏和模拟器都走同一链路）
         _gid = task.get("game_id", "")
         _should_import = bool(_gid and not task.get("import_status"))
         if _should_import:
             task["import_status"] = "discovering"
+        sync_task_lifecycle(task, bump_revision=True)
         self._persist_downloads()
         if _should_import:
             self._start_background(self._auto_import_after_extract(task_id, task))
@@ -3654,96 +4360,269 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         decky.logger.info("_sgdb: no remote artwork resolved for %s", title_zh or title_en or title_full or dir_name)
 
     async def get_pending_artwork(self, payload=None, appid: int = 0):
-        """前端调用：获取待应用的封面数据。"""
+        """前端调用：获取待应用的封面数据，读取后释放缓存避免阻塞入库提交 (L12)。"""
+        self._ensure_task_runtime()
         appid = int(payload.get("appid", appid) if isinstance(payload, dict) else (appid or 0))
-        data = self._pending_artwork.get(appid)
+        data = self._pending_artwork.pop(appid, None)
         return {"status": "success", "data": data if data else None}
 
     async def import_applied(self, payload=None, task_id: str = "", error: str = ""):
-        """前端调用：SetShortcutName + SetCustomArtwork 完成，标记导入完成"""
+        """前端调用：SetShortcutName + Launch 配置完成，核验并持久化入库；封面独立补齐 (L02/L07/L12)。"""
+        from download_queue import sync_task_lifecycle
+
+        self._ensure_task_runtime()
         task_id = str(payload.get("task_id", task_id) if isinstance(payload, dict) else str(task_id or ""))
         if not task_id or task_id not in self._downloads:
             return _err("任务不存在")
         task = self._downloads[task_id]
-        if isinstance(payload, dict):
-            error = str(payload.get("error", error) or "")
+        data = payload if isinstance(payload, dict) else {}
+        error = str(data.get("error", error) or "")
+
+        # L02: 已确认入库的完成态绝不因迟到错误通知回滚成 failed
+        if task.get("import_status") == "complete":
+            return _ok({"ok": True, "steam_imported": True, "verified_playable": bool(task.get("verified_playable", True))})
+
         if error:
+            if task.get("steam_appid"):
+                task["steam_imported"] = True
             task["import_status"] = "failed"
             task["import_error"] = error
+            sync_task_lifecycle(task, bump_revision=True)
+            self._persist_downloads()
             return _ok({"ok": False})
-        if task.get("import_status") == "complete":
-            return _ok({"ok": True})
-        if not task.get("steam_appid") or task.get("import_status") != "applying":
+
+        if not task.get("steam_appid") or task.get("import_status") not in ("applying", "awaiting_steam_sync", "config_failed"):
             return _err("Steam 快捷方式尚未导入成功")
-        if task_id and task_id in self._downloads:
-            appid = int(self._downloads[task_id].get("steam_appid", 0) or 0)
-            if appid:
-                self._pending_artwork.pop(appid, None)
-            decky.logger.info("import_applied: task %s confirming import", task_id)
 
-            # 写入 installed_games.json
-            from installed_games import add_installed_game
-            t = self._downloads[task_id]
-            game_id = str(t.get("game_id", ""))
-            title_zh = str(t.get("game_title", ""))
-            # 从 catalog 反查英文名
-            title_en = ""
-            for item in self._catalog_items:
-                if str(item.get("game_id", "")) == game_id:
-                    title_en = str(item.get("title_en", "") or item.get("title", ""))
-                    break
-            add_installed_game({
-                "game_id": game_id,
-                "title_zh": title_zh,
-                "title_en": title_en,
-                "steam_appid": int(appid or 0),
-                "install_dir": str(t.get("extract_output", "")),
-                "size_bytes": int(t.get("file_size", 0) or 0),
-                "cover_url": str(t.get("cover_url", "")),
-                "platform": str(t.get("platform") or self._get_platform_for_game(game_id)).strip().lower(),
-                "game_type": str(t.get("game_type", "")),
-                "steam_exe": str(t.get("steam_exe", "")),
-                "start_dir": str(t.get("start_dir", "")),
-                "launch_options": str(t.get("launch_options", "")),
-                "compat_tool": str(t.get("compat_tool", "")),
-                "rom_path": str(t.get("rom_path", "")),
-            })
-            self._downloads[task_id]["import_status"] = "complete"
-            # 重新下载/安装：Steam shortcut appid 可能变化 → compatdata 路径变 → 清云存档同步基准
-            # （否则旧基准会让新位置的存档误判"本地较新"而跳过云端覆盖）
-            try:
-                from cloud_save import LocalIndex
-                _idx = LocalIndex()
-                if game_id in _idx._data:
-                    _idx._data.pop(game_id)
-                    _idx._save()
-                    decky.logger.info("import_applied: cleared cloud save baseline for %s", game_id)
-            except Exception as e:
-                decky.logger.warning("import_applied: clear baseline failed: %s", e)
+        appid = int(task.get("steam_appid", 0) or 0)
+        decky.logger.info("import_applied: task %s confirming import (appid=%s)", task_id, appid)
 
-            # v0.34.9: 安装/重新下载完成 -> 立即从云端恢复存档（不等下次启动游戏）。
-            # 本地无档时静默下载；本地已有档且云端新 -> 挂起确认弹窗（复用启动比对逻辑）。
-            try:
-                self._start_background(self._post_install_cloud_restore(int(appid or 0)))
-                decky.logger.info("import_applied: post-install cloud restore scheduled (appid=%s)", appid)
-            except Exception as e:
-                decky.logger.warning("import_applied: post-install restore schedule failed: %s", e)
-        return _ok({"ok": True})
+        from installed_games import add_installed_game, verify_shortcut_launch_config
+
+        game_id = str(task.get("game_id", ""))
+        title_zh = str(task.get("game_title", ""))
+        title_en = ""
+        for item in self._catalog_items:
+            if str(item.get("game_id", "")) == game_id:
+                title_en = str(item.get("title_en", "") or item.get("title", ""))
+                break
+
+        plat = str(task.get("platform") or self._get_platform_for_game(game_id)).strip().lower()
+        gtype = str(task.get("game_type", "") or "")
+        is_pc = (gtype == "pc") or (plat == "pc")
+
+        current, _ = _resolve_steam_userdata_for_write()
+        if not self._import_account_matches(task, current):
+            task.update(import_status="config_failed", verified_playable=False, import_error="Steam 账号已切换或未就绪")
+            sync_task_lifecycle(task, bump_revision=True)
+            self._persist_downloads()
+            return _err(task["import_error"])
+
+        # L07: 区分兼容层配置失败 vs 已成功入库
+        compat_frontend_ok = data.get("compat_applied")
+        if is_pc and task.get("compat_ok") is False and compat_frontend_ok is not True:
+            userdata_dir = _find_steam_userdata_dir()
+            steam_root = os.path.dirname(os.path.dirname(userdata_dir)) if userdata_dir else ""
+            cfg_exists = bool(steam_root and os.path.isfile(os.path.join(steam_root, "config", "config.vdf")))
+            if cfg_exists:
+                task["steam_imported"] = True
+                task["verified_playable"] = False
+                task["import_status"] = "config_failed"
+                task["import_error"] = "Proton 兼容层写入失败，已保留快捷方式与安装包，请点击重试配置"
+                sync_task_lifecycle(task, bump_revision=True)
+                self._persist_downloads()
+                return _ok({"ok": False, "steam_imported": True, "verified_playable": False, "config_failed": True})
+
+        dl_bytes = int(task.get("file_size", 0) or 0)
+        inst_dir = str(task.get("extract_output", "") or "").strip()
+        rom_path = str(task.get("rom_path", "") or "").strip()
+        if rom_path and os.path.isfile(rom_path):
+            install_bytes = int(os.path.getsize(rom_path))
+        elif inst_dir and os.path.isdir(inst_dir):
+            install_bytes = int(self._compute_dir_bytes(inst_dir))
+        else:
+            install_bytes = dl_bytes
+
+        # 回读核验 Steam 入口、参数、兼容层与记录 (L07)
+        userdata_dir = current
+        ver = verify_shortcut_launch_config(
+            userdata_dir,
+            appid,
+            expected_exe=str(task.get("steam_exe", "") or ""),
+            expected_start_dir=str(task.get("start_dir", "") or ""),
+            expected_launch_options=str(task.get("launch_options", "") or ""),
+            require_compat_tool=str(task.get("compat_tool", "") or "") if is_pc else "",
+
+        )
+        task["verification_issues"] = list(ver.get("issues") or [])
+        task["verified_playable"] = bool(ver.get("verified_playable"))
+        if not task["verified_playable"]:
+            waiting = "shortcut_not_in_vdf" in task["verification_issues"]
+            task.update(steam_imported=bool(ver.get("steam_imported")),
+                        import_status="awaiting_steam_sync" if waiting else "config_failed",
+                        import_error="等待 Steam 同步" if waiting else "启动配置回读不符，请重试配置")
+            sync_task_lifecycle(task, bump_revision=True)
+            self._persist_downloads()
+            return _ok({"ok": False, "verified_playable": False, "issues": task["verification_issues"]})
+
+        add_installed_game({
+            "game_id": game_id,
+            "title_zh": title_zh,
+            "title_en": title_en,
+            "steam_appid": int(appid or 0),
+            "install_dir": inst_dir,
+            "download_bytes": dl_bytes,
+            "install_size_bytes": install_bytes,
+            "size_bytes": install_bytes or dl_bytes,
+            "cover_url": str(task.get("cover_url", "")),
+            "platform": plat,
+            "game_type": gtype,
+            "steam_exe": str(task.get("steam_exe", "")),
+            "start_dir": str(task.get("start_dir", "")),
+            "launch_options": str(task.get("launch_options", "")),
+            "compat_tool": str(task.get("compat_tool", "")),
+            "rom_path": rom_path,
+            "steam_imported": True,
+        })
+
+        from installed_games import find_by_game_id
+        record = find_by_game_id(game_id)
+        if not record or int(record.get("steam_appid") or 0) != appid:
+            task.update(import_status="config_failed", verified_playable=False, import_error="安装记录回读失败")
+            sync_task_lifecycle(task, bump_revision=True)
+            self._persist_downloads()
+            return _err(task["import_error"])
+        task["steam_imported"] = True
+        task["import_status"] = "complete"
+        task["import_error"] = ""
+        sync_task_lifecycle(task, bump_revision=True)
+        self._persist_downloads()
+
+        # Reinstall must preserve pending conflicts, uploads and last known content.
+        try:
+            self._start_background(self._post_install_cloud_restore(int(appid or 0)))
+            decky.logger.info("import_applied: post-install cloud restore scheduled (appid=%s)", appid)
+        except Exception as e:
+            decky.logger.warning("import_applied: post-install restore schedule failed: %s", e)
+        return _ok({"ok": True, "steam_imported": True, "verified_playable": task["verified_playable"]})
+
+    async def download_reconcile_import(self, payload=None):
+        """统一恢复/对账入库流程：依据创建意图与当前账户核对现存入口，不重复创建快捷方式 (B6)。"""
+        from download_queue import sync_task_lifecycle
+        from installed_games import reconcile_shortcut_import
+
+        data = payload if isinstance(payload, dict) else {}
+        task_id = str(data.get("task_id", "") or "").strip()
+        chosen_appid = int(data.get("appid", 0) or 0)
+        task = self._downloads.get(task_id)
+        if not task:
+            return _err("任务不存在")
+
+        userdata_dir, userdata_err = _resolve_steam_userdata_for_write()
+        if not userdata_dir:
+            return _err(f"无法确认当前 Steam 账号（{userdata_err}），已暂停修改快捷方式")
+
+        intent = dict(task.get("import_intent") or {}) if isinstance(task.get("import_intent"), dict) else {}
+        if not self._import_account_matches(task, userdata_dir):
+            return _err("检测到 Steam 账号已切换，请切回原安装账号后再继续入库")
+
+        if chosen_appid > 0:
+            task["steam_appid"] = chosen_appid
+            if intent:
+                intent["assigned_appid"] = chosen_appid
+                task["import_intent"] = intent
+            task.pop("shortcut_candidates", None)
+            sync_task_lifecycle(task, bump_revision=True)
+            self._persist_downloads()
+            return await self.steam_finish_import({"task_id": task_id, "appid": chosen_appid})
+
+        shortcuts_path = os.path.join(userdata_dir, "config", "shortcuts.vdf")
+        exe_path = str(intent.get("steam_exe") or task.get("steam_exe") or "")
+        if exe_path:
+            rec = reconcile_shortcut_import(
+                shortcuts_path,
+                exe_path=exe_path,
+                start_dir=str(intent.get("start_dir") or task.get("start_dir") or ""),
+                launch_options=str(intent.get("launch_options") or task.get("launch_options") or ""),
+                rom_path=str(intent.get("rom_path") or task.get("rom_path") or ""),
+                game_id=str(task.get("game_id") or ""),
+                desired_title=str(task.get("game_title") or ""),
+                pre_existing_appids=intent.get("pre_existing_appids"),
+                assigned_appid=int(task.get("steam_appid") or intent.get("assigned_appid") or 0),
+            )
+            if rec.get("status") == "ambiguous":
+                task["import_status"] = "awaiting_verification"
+                task["shortcut_candidates"] = rec.get("candidates") or []
+                task["import_error"] = "发现多个候选 Steam 入口，请核对后选择"
+                sync_task_lifecycle(task, bump_revision=True)
+                self._persist_downloads()
+                return _ok(self._task_response(task))
+            if rec.get("status") == "matched" and int(rec.get("appid") or 0):
+                matched_appid = int(rec["appid"])
+                task["steam_appid"] = matched_appid
+                if intent:
+                    intent["assigned_appid"] = matched_appid
+                    task["import_intent"] = intent
+                task.pop("shortcut_candidates", None)
+                self._persist_downloads()
+                return await self.steam_finish_import({"task_id": task_id, "appid": matched_appid})
+
+        if int(task.get("steam_appid") or 0) > 0:
+            return await self.steam_finish_import({"task_id": task_id, "appid": int(task["steam_appid"])})
+
+        # 没有快捷方式可复用 → 重新走统一导入检查，复用已解压目录（绝不重解压）
+        task["import_status"] = "discovering"
+        task["import_error"] = ""
+        sync_task_lifecycle(task, bump_revision=True)
+        self._persist_downloads()
+        await self._auto_import_after_extract(task_id, task)
+        return _ok(self._task_response(task))
 
     async def _post_install_cloud_restore(self, appid: int):
-        # 安装/重新下载完成后自动同步云端存档（本地空->直接恢复，本地有->挂起确认）
+        # 安装/重新下载完成后仅在开启 cloud_save_auto_restore_on_install 时检查云端恢复（本地有旧进度时挂起确认）(S09)
         if not appid:
+            return
+        if not self._install_restore_enabled():
+            decky.logger.info("post-install restore skipped appid=%s (cloud_save_auto_restore_on_install disabled)", appid)
+            try:
+                if hasattr(decky, "emit_event"):
+                    decky.emit_event(
+                        "cloud_save_auto",
+                        phase="install",
+                        appid=int(appid),
+                        status="skipped_disabled",
+                        message="已按设置跳过安装后自动云端恢复",
+                    )
+            except Exception:
+                pass
             return
         try:
             await asyncio.sleep(2)  # 等 installed_games.json 落盘
-            r = await self.cloud_save_sync_on_launch({"appid": int(appid)})
+            r = await self.cloud_save_sync_on_launch({
+                "appid": int(appid),
+                "source": "post_install",
+                "allow_live_overwrite": True,
+            })
             st = r.get("status") if isinstance(r, dict) else r
+            data_obj = r.get("data") if isinstance(r, dict) and isinstance(r.get("data"), dict) else {}
             import json as _j
             decky.logger.info(
                 "post-install restore appid=%s -> %s data=%s",
                 appid, st,
-                _j.dumps(r.get("data"), ensure_ascii=False)[:200],
+                _j.dumps(data_obj, ensure_ascii=False)[:200],
             )
+            try:
+                if hasattr(decky, "emit_event"):
+                    decky.emit_event(
+                        "cloud_save_auto",
+                        phase="install",
+                        appid=int(appid),
+                        game_id=data_obj.get("game_id", ""),
+                        status=data_obj.get("status", st),
+                        message=data_obj.get("message", ""),
+                    )
+            except Exception:
+                pass
         except Exception as e:
             decky.logger.warning("post-install restore failed appid=%s: %s", appid, e)
 
@@ -3990,11 +4869,24 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         return {}
 
     async def download_list(self, payload=None):
-        return _ok({"tasks": [self._task_response(t) for t in self._downloads.values()]})
+        return _ok({
+            "tasks": [self._task_response(t) for t in self._downloads.values()],
+            "engine_health": self._get_engine_health(),
+            "server_ts": time.time(),
+        })
 
-    async def _control_download(self, task_id: str, action: str):
+    async def _control_download(self, task_id: str, action: str, *, request_id: str = ""):
+        self._ensure_task_runtime()
+        req_id = str(request_id or "").strip()
+        if action == "cancel" and req_id:
+            self._cancelled_requests.add(req_id)
+            mapped = self._inflight_requests.get(req_id)
+            if mapped and not task_id:
+                task_id = mapped
         task = self._downloads.get(task_id)
         if not task:
+            if action == "cancel" and req_id:
+                return _ok({"cancelled": True, "request_cancelled": True})
             return _err("任务不存在")
         coord = self._get_download_coordinator()
         if task.get("extract_status") in ("queued", "running") or task.get("import_status") in ("discovering", "need_shortcut", "importing", "applying"):
@@ -4007,15 +4899,18 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     task = self._downloads.get(task_id)
                     if not task:
                         return _err("任务不存在")
+                    self._reset_extraction(task_id, task)
                     task["extract_status"] = "queued"
                     task["extract_progress"] = 0
                     task["extract_error"] = ""
+                    task["error_category"] = ""
+                    task["first_failed_file"] = ""
                     task["import_status"] = ""
                     task["import_error"] = ""
                     self._persist_downloads()
                     self._start_background(self._auto_extract(task_id, task))
                 return _ok(self._task_response(task))
-            if ext_st == "complete" and imp_st == "failed":
+            if ext_st == "complete" and imp_st in ("failed", "awaiting_verification", "awaiting_steam_sync", "config_failed"):
                 async with coord.lock_for(task_id):
                     task = self._downloads.get(task_id)
                     if not task:
@@ -4041,8 +4936,11 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                     self._link_fetcher_for_task(task),
                     dl_dir,
                 )
+                self._record_engine_ok()
             except Exception as e:
                 from cloud_download import format_cloud_error
+                if self._is_engine_transport_error(e):
+                    self._record_engine_failure(str(e))
                 msg = format_cloud_error(e, provider_id)
                 task["error"] = msg
                 self._persist_downloads()
@@ -4058,10 +4956,24 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 task = self._downloads.get(task_id)
                 if not task:
                     return _err("任务不存在")
-                if task.get("extract_status") in ("queued", "running") or task.get("import_status") in ("discovering", "need_shortcut", "importing", "applying"):
+                if action != "cancel" and (task.get("extract_status") in ("queued", "running") or task.get("import_status") in ("discovering", "need_shortcut", "importing", "applying")):
                     return _err("正在安装游戏，请等待安装结束")
                 if action == "resume" and task.get("file_items") and self._engine and self._engine.ready:
                     return _err("下载引擎正忙，请稍后重试")
+
+                if action == "cancel":
+                    task_req = str(task.get("request_id", "") or "").strip()
+                    if task_req:
+                        self._cancelled_requests.add(task_req)
+                    if task_id in self._extract_procs:
+                        self._extract_cancelled.add(task_id)
+                        proc = self._extract_procs.get(task_id)
+                        term = getattr(proc, "terminate", None)
+                        if callable(term):
+                            try:
+                                term()
+                            except ProcessLookupError:
+                                pass
 
                 from download_queue import _is_not_found_error
                 gids = list(dict.fromkeys(task.get("gids") or ([task["gid"]] if task.get("gid") else [])))
@@ -4111,9 +5023,11 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             if cancelled_done:
                 coord.cleanup_task(task_id)
 
-    async def download_cancel(self, payload=None, task_id: str = ""):
-        task_id = str(payload.get("task_id", task_id) if isinstance(payload, dict) else task_id or "")
-        return await self._control_download(task_id, "cancel")
+    async def download_cancel(self, payload=None, task_id: str = "", request_id: str = ""):
+        if isinstance(payload, dict):
+            task_id = str(payload.get("task_id", task_id) or "")
+            request_id = str(payload.get("request_id", request_id) or "")
+        return await self._control_download(str(task_id or ""), "cancel", request_id=request_id)
 
     async def download_pause(self, payload=None, task_id: str = ""):
         task_id = str(payload.get("task_id", task_id) if isinstance(payload, dict) else task_id or "")
@@ -4122,6 +5036,420 @@ class Plugin(LibraryFeatures, CatalogFeatures):
     async def download_resume(self, payload=None, task_id: str = ""):
         task_id = str(payload.get("task_id", task_id) if isinstance(payload, dict) else task_id or "")
         return await self._control_download(task_id, "resume")
+
+    async def download_retry(self, payload=None, task_id: str = ""):
+        """纯下载失败就地重试：将失败分片重置为 paused（保留有效 .aria2 + .partmeta），再调用续传 (D13)。"""
+        task_id = str(payload.get("task_id", task_id) if isinstance(payload, dict) else task_id or "")
+        task = self._downloads.get(task_id)
+        if not task:
+            return _err("任务不存在")
+        if str(task.get("status", "") or "").lower() == "failed":
+            task["status"] = "paused"
+            task["error"] = ""
+            task["error_category"] = ""
+            for it in (task.get("file_items") or ()):
+                if isinstance(it, dict) and str(it.get("status", "") or "").lower() == "failed":
+                    it["status"] = "paused"
+                    it["refresh_attempts"] = 0
+                    it["last_error"] = ""
+        return await self._control_download(task_id, "resume")
+
+    async def download_switch_source(self, payload=None):
+        """更换失败任务的网盘来源：核验新来源文件身份与预期长度，匹配则保留有效分片，否则重下 (D02/D13)。"""
+        from download_queue import build_file_items, sync_task_lifecycle, target_disk_path
+        from cloud_download import configured_alist_url, detect_provider_id, format_cloud_error, resolve_cloud_download_plan
+
+        data = payload if isinstance(payload, dict) else {}
+        task_id = str(data.get("task_id", "") or "").strip()
+        new_url = str(data.get("share_url", "") or "").strip()
+        new_code = str(data.get("access_code", "") or "").strip()
+        if not task_id or task_id not in self._downloads:
+            return _err("任务不存在")
+        if not new_url:
+            return _err("请提供新的分享链接")
+        task = self._downloads[task_id]
+        provider_id = None
+        try:
+            alist_url = configured_alist_url(self._session_mgr)
+            provider_id = detect_provider_id(new_url, alist_url=alist_url)
+            plan = await resolve_cloud_download_plan(
+                share_url=new_url,
+                file_name=str(task.get("file_name") or task.get("game_title") or ""),
+                game_id=str(task.get("game_id") or ""),
+                game_title=str(task.get("game_title") or ""),
+                platform=str(task.get("platform") or ""),
+                openpath=str(task.get("openpath") or ""),
+                access_code=new_code,
+                session_mgr=self._session_mgr,
+                tianyi_provider=self._tianyi,
+                baidu_provider=self._get_baidu_provider(),
+                providers=self._cloud_provider_map(),
+            )
+            dl_dir = str(task.get("download_dir") or "").strip() or self._get_dl_dir()
+            new_items = build_file_items(
+                plan.files,
+                provider_id=plan.provider_id.value,
+                share_id=plan.share_id,
+                share_url=plan.share_url,
+                access_code=plan.archive_password or new_code,
+                download_dir=dl_dir,
+                owner_task_id=task_id,
+            )
+            for it in new_items:
+                it["status"] = "paused"
+            task["share_url"] = plan.share_url
+            task["provider"] = plan.provider_id.value
+            task["archive_password"] = plan.archive_password or new_code
+            self._reset_extraction(task_id, task)
+            task["file_items"] = new_items
+            task["file_names"] = [it["name"] for it in new_items]
+            task["file_sizes"] = [it["size_bytes"] for it in new_items]
+            task["file_size"] = sum(task["file_sizes"])
+            task["status"] = "paused"
+            task["extract_status"] = ""
+            task["extract_error"] = ""
+            task["error"] = ""
+            task["error_category"] = ""
+            if new_items:
+                p_dir, p_name = target_disk_path(dl_dir, new_items[0])
+                task["file_path"] = os.path.join(p_dir, p_name)
+            sync_task_lifecycle(task, bump_revision=True)
+            self._persist_downloads()
+            if self._engine and self._engine.ready:
+                return await self._control_download(task_id, "resume")
+            return _ok(self._task_response(task))
+        except Exception as e:
+            return _err(format_cloud_error(e, provider_id))
+
+    async def download_verify_archives(self, payload=None):
+        """对已下载压缩包运行长度核验与 7zz t 完整性检测，输出精准坏包信息 (B5/D06)。"""
+        from download_queue import sync_task_lifecycle, verify_completed_file_sizes
+        import shutil
+
+        data = payload if isinstance(payload, dict) else {}
+        task_id = str(data.get("task_id", "") or "").strip()
+        task = self._downloads.get(task_id)
+        if not task:
+            return _err("任务不存在")
+
+        self._ensure_task_runtime()
+        disk_paths, all_archive_paths, archive_files, download_dir, _ = self._collect_task_archive_files(task)
+        missing = [os.path.relpath(p, download_dir) for p in disk_paths if not os.path.isfile(p)]
+        if missing:
+            task["verify_status"] = "failed"
+            task["error_category"] = "missing_volume"
+            task["first_failed_file"] = missing[0]
+            msg = f"缺少文件：{', '.join(missing)}"
+            task["extract_error"] = msg
+            sync_task_lifecycle(task, bump_revision=True)
+            self._persist_downloads()
+            return _ok({"verified": False, "category": "missing_volume", "first_failed_file": missing[0], "message": msg})
+
+        if task.get("file_items"):
+            ver = verify_completed_file_sizes(task, download_dir)
+            if not ver.get("ok"):
+                mm = (ver.get("mismatches") or [{}])[0]
+                task["verify_status"] = "failed"
+                task["error_category"] = "size_mismatch"
+                task["first_failed_file"] = str(mm.get("name", "") or "")
+                msg = f"字节长度不符：{mm.get('name', '')} ({mm.get('actual', 0)}/{mm.get('expected', 0)})"
+                task["extract_error"] = msg
+                sync_task_lifecycle(task, bump_revision=True)
+                self._persist_downloads()
+                return _ok({"verified": False, "category": "size_mismatch", "first_failed_file": task["first_failed_file"], "message": msg})
+
+        if not archive_files:
+            task["verify_status"] = "complete"
+            sync_task_lifecycle(task, bump_revision=True)
+            self._persist_downloads()
+            return _ok({"verified": True, "category": "ok", "first_failed_file": "", "message": "非压缩包文件，长度校验通过"})
+
+        plugin_dir = os.path.dirname(os.path.abspath(__file__))
+        seven_zip = os.path.join(plugin_dir, "defaults", "bin", "7zz")
+        if not os.path.isfile(seven_zip):
+            return _err("缺少 7zz 校验程序")
+
+        task["verify_status"] = "running"
+        sync_task_lifecycle(task, bump_revision=True)
+        catalog_entry = self._lookup_catalog_entry(str(task.get("game_id", "")))
+        notes_text = str(catalog_entry.get("notes") or catalog_entry.get("note") or "").strip()
+        pwds = list(dict.fromkeys([
+            *(task.get("archive_passwords") or []),
+            *_extract_archive_password_candidates(notes_text, str(task.get("game_notes", "") or "")),
+            str(task.get("archive_password", "") or "").strip(),
+            "oldmanemu.net",
+            "",
+        ]))
+
+        for af in archive_files:
+            ok_one = False
+            last_cls = {"category": "corrupt_data", "message": "校验失败", "first_failed_file": os.path.basename(af), "retry_passwords": False}
+            for pwd in pwds:
+                res = await self._run_7zz_command(
+                    seven_zip,
+                    [seven_zip, "t", f"-p{pwd}", af, "-y", "-sccUTF-8"],
+                    task_id=task_id,
+                    archive_path=af,
+                    stall_timeout_sec=120.0,
+                )
+                if res["ok"]:
+                    ok_one = True
+                    break
+                last_cls = res["classification"] or last_cls
+                if not last_cls.get("retry_passwords"):
+                    break
+            if not ok_one:
+                task["verify_status"] = "failed"
+                task["error_category"] = str(last_cls.get("category", "corrupt_data"))
+                task["failed_archive"] = os.path.basename(af)
+                task["first_failed_file"] = str(last_cls.get("first_failed_file", "") or os.path.basename(af))
+                task["extract_error"] = str(last_cls.get("message", "校验失败"))
+                sync_task_lifecycle(task, bump_revision=True)
+                self._persist_downloads()
+                return _ok({
+                    "verified": False,
+                    "category": task["error_category"],
+                    "first_failed_file": task["first_failed_file"],
+                    "failed_archive": task["failed_archive"],
+                    "message": task["extract_error"],
+                })
+
+        task["verify_status"] = "complete"
+        task.pop("failed_archive", None)
+        task["error_category"] = ""
+        task["first_failed_file"] = ""
+        sync_task_lifecycle(task, bump_revision=True)
+        self._persist_downloads()
+        return _ok({"verified": True, "category": "ok", "first_failed_file": "", "message": "全部压缩包完整性校验通过"})
+
+    async def download_extract_cancel(self, payload=None):
+        """安全中止正在运行的 7zz 解压子进程并保留已下载安装包 (B5/D07)。"""
+        from download_queue import sync_task_lifecycle
+
+        self._ensure_task_runtime()
+        data = payload if isinstance(payload, dict) else {}
+        task_id = str(data.get("task_id", "") or "").strip()
+        task = self._downloads.get(task_id)
+        if not task:
+            return _err("任务不存在")
+        self._extract_cancelled.add(task_id)
+        task["extract_generation"] = int(task.get("extract_generation", 0)) + 1
+        proc = self._extract_procs.get(task_id)
+        if proc is not None:
+            term = getattr(proc, "terminate", None)
+            if callable(term):
+                try:
+                    term()
+                except ProcessLookupError:
+                    pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                kill = getattr(proc, "kill", None)
+                if callable(kill):
+                    try:
+                        kill()
+                    except ProcessLookupError:
+                        pass
+        task["extract_status"] = "failed"
+        task["error_category"] = "cancelled"
+        task["extract_error"] = "解压已安全中止，可清理暂存区或重新解压"
+        staging_dir = str(task.get("staging_dir", "") or "")
+        if staging_dir:
+            task["staging_bytes"] = self._compute_dir_bytes(staging_dir)
+        sync_task_lifecycle(task, bump_revision=True)
+        self._persist_downloads()
+        return _ok(self._task_response(task))
+
+    async def download_cleanup_staging(self, payload=None):
+        """清理失败解压遗留的任务暂存目录，绝不删除已验证分卷包 (B5/D05)。"""
+        if blocked := self._build_safety_error("清理或替换安装文件"):
+            return blocked
+        from download_queue import sync_task_lifecycle
+        import shutil
+
+        data = payload if isinstance(payload, dict) else {}
+        task_id = str(data.get("task_id", "") or "").strip()
+        task = self._downloads.get(task_id)
+        if not task:
+            return _err("任务不存在")
+        staging_dir = str(task.get("staging_dir", "") or "").strip()
+        freed = 0
+        if staging_dir and os.path.isdir(staging_dir):
+            st_real = os.path.realpath(staging_dir)
+            if os.path.basename(os.path.dirname(st_real)) == ".staging":
+                freed = self._compute_dir_bytes(st_real)
+                shutil.rmtree(st_real, ignore_errors=True)
+        task["staging_bytes"] = 0
+        if not staging_dir or not os.path.exists(staging_dir):
+            task["staging_dir"] = ""
+        sync_task_lifecycle(task, bump_revision=True)
+        self._persist_downloads()
+        return _ok({"freed_bytes": freed, "task": self._task_response(task)})
+
+    async def download_cleanup_files(self, payload=None):
+        """预览或安全清理未完成/失败任务的独占下载与暂存文件，绝不删共享文件或已入库文件 (D14)。"""
+        from download_queue import collect_task_exclusive_cleanup_plan, _is_not_found_error
+        from installed_games import load_installed_games
+        import shutil
+
+        data = payload if isinstance(payload, dict) else {}
+        task_id = str(data.get("task_id", "") or "").strip()
+        preview = bool(data.get("preview", False))
+        remove_record = bool(data.get("remove_record", False))
+        task = self._downloads.get(task_id)
+        if not task:
+            return _err("任务不存在")
+
+        if task.get("extract_status") in ("queued", "running") or task.get("import_status") in ("discovering", "need_shortcut", "importing", "applying"):
+            return _err("正在安装游戏，无法清理文件")
+
+        if not preview:
+            if blocked := self._build_safety_error("清理下载文件"):
+                return blocked
+            gids = list(dict.fromkeys(task.get("gids") or ([task["gid"]] if task.get("gid") else [])))
+            if gids and self._engine and self._engine.ready:
+                for gid in gids:
+                    try:
+                        await self._engine.rpc.remove(gid)
+                    except Exception as exc:
+                        if not _is_not_found_error(exc):
+                            return _err(f"中止活动下载失败: {exc}")
+
+        plan = collect_task_exclusive_cleanup_plan(
+            task,
+            self._get_dl_dir(),
+            all_tasks=self._downloads,
+            installed_games=load_installed_games(),
+            shortcuts=_load_steam_shortcuts(),
+        )
+        if preview:
+            return _ok({
+                "preview": True,
+                "files": plan["files"],
+                "total_bytes": int(plan["total_bytes"]),
+                "skipped_details": plan["skipped"],
+            })
+
+        freed = 0
+        deleted_paths: list[str] = []
+        failed_details: list[dict] = []
+        for entry in plan["files"]:
+            fp = str(entry.get("path", "") or "")
+            if not fp:
+                continue
+            try:
+                sz = int(os.lstat(fp).st_size)
+                os.remove(fp)
+                freed += sz
+                deleted_paths.append(fp)
+            except OSError as exc:
+                failed_details.append({"path": fp, "reason": str(exc)})
+
+        for rdir in plan["remove_dirs"]:
+            if not os.path.isdir(rdir):
+                continue
+            try:
+                if os.path.basename(os.path.dirname(rdir)) == ".staging":
+                    if not failed_details:
+                        shutil.rmtree(rdir, ignore_errors=True)
+                elif not os.listdir(rdir):
+                    os.rmdir(rdir)
+            except OSError:
+                pass
+
+        if remove_record:
+            task["status"] = "cancelled"
+            self._downloads.pop(task_id, None)
+            self._get_download_coordinator().cleanup_task(task_id)
+        else:
+            task["staging_bytes"] = 0
+            if task.get("staging_dir") and not os.path.exists(str(task["staging_dir"])):
+                task["staging_dir"] = ""
+        self._persist_downloads()
+        return _ok({
+            "preview": False,
+            "freed_bytes": freed,
+            "deleted_paths": deleted_paths,
+            "skipped_details": plan["skipped"],
+            "failed_details": failed_details,
+            "removed_record": remove_record,
+        })
+
+    def _reset_extraction(self, task_id, task):
+        self._ensure_task_runtime()
+        self._extract_cancelled.discard(task_id)
+        task["extract_generation"] = int(task.get("extract_generation", 0)) + 1
+        for key in ("extract_task_id", "first_failed_file", "failed_archive", "verify_status", "verify_error"):
+            task.pop(key, None)
+        task["extract_progress"] = 0
+
+    async def download_replace_package(self, payload=None):
+        """重下损坏或缺失的指定分卷/压缩包，同时保留其余已验证分片 (B5/D06)。"""
+        if blocked := self._build_safety_error("清理或替换安装文件"):
+            return blocked
+        from download_queue import target_disk_path, sync_task_lifecycle
+
+        data = payload if isinstance(payload, dict) else {}
+        task_id = str(data.get("task_id", "") or "").strip()
+        target_file = str(data.get("file_name") or data.get("target_file") or "").strip()
+        task = self._downloads.get(task_id)
+        if not task:
+            return _err("任务不存在")
+        dl_dir = str(task.get("download_dir") or "").strip() or os.path.dirname(task.get("file_path") or "") or self._get_dl_dir()
+        items = task.get("file_items") or []
+        from download_queue import authorize_archive_deletion
+        from installed_games import load_installed_games
+        if task.get("extract_status") in ("running", "queued", "complete") or task.get("status") == "downloading":
+            return _err("请先暂停下载或等待安装结束")
+        selected = [it for it in items if it.get("name") == target_file] if target_file else items
+        if len(selected) != 1:
+            return _err("无法确认损坏的分卷，请选择要重新下载的安装包")
+        item = selected[0]
+        if item.get("owner_task_id") and item["owner_task_id"] != task_id:
+            return _err("安装包不属于当前任务")
+        d_dir, b_name = target_disk_path(dl_dir, item)
+        fp = os.path.join(d_dir, b_name)
+        paths = [path for path in (fp, fp+".aria2", fp+".partmeta.json") if os.path.lexists(path)]
+        other_tasks = [dict(t, status="paused") for t in self._downloads.values() if t is not task]
+        auth = authorize_archive_deletion(dl_dir, task, [fp] if os.path.lexists(fp) else [],
+            all_tasks=other_tasks, installed_games=load_installed_games(),
+            shortcuts=_load_steam_shortcuts(), require_task_ownership=True)
+        if auth["skipped"] or any(os.path.islink(p) or not os.path.isfile(p) or os.stat(p).st_nlink > 1 for p in paths):
+            return _err("安装包被占用、共享或归属不明，已保留原文件")
+        if not item.get("owner_task_id") and paths and not task.get("created_files"):
+            # Never unlink an unowned legacy archive. Redownload into a new task directory.
+            if len(items) != 1:
+                return _err("无法确认旧分卷归属，请在新任务中下载")
+            from download_queue import task_isolated_dir
+            import tempfile
+            folder = task_isolated_dir(dl_dir, task_id=task_id)
+            os.makedirs(folder, exist_ok=True)
+            dl_dir = tempfile.mkdtemp(prefix="replacement-", dir=folder)
+            fp = os.path.join(*target_disk_path(dl_dir, item))
+            paths = []
+            task.update(download_dir=dl_dir, file_path=fp)
+            item.update(owner_task_id=task_id, disk_path=fp)
+        if not os.path.realpath(fp).startswith(os.path.realpath(dl_dir) + os.sep):
+            return _err("安装包路径不属于本次任务")
+        try:
+            for path in paths:
+                os.remove(path)
+        except OSError as exc:
+            return _err(f"无法重置分卷: {exc}")
+        item.update(status="paused", gid="", completed_bytes=0, refresh_attempts=0, last_error="")
+        self._reset_extraction(task_id, task)
+        task["status"] = "paused"
+        task["extract_status"] = ""
+        task["extract_error"] = ""
+        task["verify_status"] = ""
+        task["error"] = ""
+        task["error_category"] = ""
+        sync_task_lifecycle(task, bump_revision=True)
+        self._persist_downloads()
+        if self._engine and self._engine.ready:
+            return await self._control_download(task_id, "resume")
+        return _ok(self._task_response(task))
 
     # ── 解压 callable ──────────────────────
 
@@ -4159,7 +5487,17 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 _safe_path_component(_archive_display_name(archive_path), fallback="game"),
             )
         if not _core:
-            return _err("Rust core not loaded")
+            plugin_dir = os.path.dirname(os.path.abspath(__file__))
+            seven_zip = os.path.join(plugin_dir, "defaults", "bin", "7zz")
+            if not os.path.isfile(seven_zip):
+                return _err("缺少 7zz 解压程序（Rust core 未加载）")
+            os.makedirs(output_dir, exist_ok=True)
+            cmd_args = [seven_zip, "x", f"-p{password}", archive_path, f"-o{output_dir}", "-bsp1", "-y", "-aoa", "-sccUTF-8"]
+            res = await self._run_7zz_command(seven_zip, cmd_args, archive_path=archive_path)
+            if not res["ok"]:
+                cls = res["classification"] or {}
+                return _err(str(cls.get("message") or "解压失败"))
+            return _ok({"status": "complete", "output_dir": output_dir})
         try:
             loop = asyncio.get_event_loop()
             result_c = await loop.run_in_executor(
@@ -4280,6 +5618,11 @@ class Plugin(LibraryFeatures, CatalogFeatures):
 
     async def list_catalog(self, payload=None, page: int = 1, page_size: int = 30, query: str = "", platform: str = "", genre: str = "", source: str = ""):
         if not self._catalog_loaded:
+            try:
+                await self._ensure_catalog_ready()
+            except Exception:
+                pass
+        if not self._catalog_loaded:
             return _err("目录未加载")
         try:
             if isinstance(payload, dict):
@@ -4322,13 +5665,24 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             page = max(1, page)
             page_size = min(100, max(1, page_size))
 
-            # 分组多盘/多版本游戏（与 get_platform_games 一致）
-            try:
-                import asyncio
-                loop = asyncio.get_event_loop()
-                grouped = await loop.run_in_executor(None, _group_catalog_items, items)
-            except Exception:
-                grouped = items
+            # 分组多盘/多版本游戏（按快照版本缓存分组结果，避免翻页/重入重复计算）
+            catalog_rev = getattr(getattr(self, "_catalog_refresh_cache", None), "revision", 0)
+            cache_store = getattr(self, "_list_catalog_grouped", None)
+            if cache_store is None:
+                cache_store = {}
+                self._list_catalog_grouped = cache_store
+            cache_key = (id(self._catalog_items), len(self._catalog_items), catalog_rev, platform or "all", genre or "all", source or "all", query)
+            grouped = cache_store.get(cache_key)
+            if grouped is None:
+                try:
+                    import asyncio
+                    loop = asyncio.get_event_loop()
+                    grouped = await loop.run_in_executor(None, _group_catalog_items, items)
+                except Exception:
+                    grouped = items
+                if len(cache_store) >= 16:
+                    cache_store.clear()
+                cache_store[cache_key] = grouped
             total = len(grouped)
 
             start = (page - 1) * page_size
@@ -4370,34 +5724,64 @@ class Plugin(LibraryFeatures, CatalogFeatures):
 
     async def uninstall_game(self, payload=None, game_id: str = ""):
         """卸载游戏：删除安装目录 + 清理 JSON。"""
+        if blocked := self._build_safety_error("卸载游戏"):
+            return blocked
         game_id = str(payload.get("game_id", game_id) if isinstance(payload, dict) else str(game_id or ""))
         if await self._library_game_running(game_id):
             return _err("游戏运行中，请先退出再卸载")
-        from installed_games import handle_uninstall_game
-        result = await handle_uninstall_game(game_id, protected_dirs=[self._install_base(), self._get_dl_dir(), os.path.join(self._install_base(), "Emulators")])
+        from installed_games import handle_uninstall_game, plan_game_removal
+        protected = [self._install_base(), self._get_dl_dir(), os.path.join(self._install_base(), "Emulators")]
+        plan = plan_game_removal(game_id, mode="uninstall_files", protected_dirs=protected)
+        if plan.get("found") and not plan.get("ok"):
+            reason = str(plan.get("blocked_reason", "") or "")
+            if reason == "unmanaged_local_files":
+                return _err("本地关联游戏请使用移除记录，原文件不会删除")
+            if reason == "protected_directory":
+                return _err("该记录指向共享目录，不能整体删除，请手动管理游戏文件")
+            if reason == "shared_install_dir":
+                return _err("该目录与其他游戏共用，不能整体删除")
+            return _err("安装目录无效，不能自动卸载")
+        result = await handle_uninstall_game(game_id, protected_dirs=protected)
         return _ok(result["data"]) if result.get("status") == "success" else _err(result.get("message", ""))
+
+    def _media_mount_signature(self) -> tuple[str, ...]:
+        """快速获取可移动存储根目录与挂载点状态签名（无递归扫描）(L10)。"""
+        sig: list[str] = []
+        for prefix in ("/run/media", "/media"):
+            try:
+                if os.path.isdir(prefix):
+                    for name in sorted(os.listdir(prefix)):
+                        sub = os.path.join(prefix, name)
+                        sig.append(f"{sub}:{int(os.path.ismount(sub))}")
+            except OSError:
+                pass
+        return tuple(sig)
 
     async def installed_shortcut_appids(self):
         """已安装游戏的 Steam shortcut AppID 集合。
 
-        供前端游戏模式库 tab 过滤器使用——NewFreedeck 安装的非 Steam
-        shortcut 以此判定 "已安装"（Steam 原生 installed 标志对非
-        Steam 应用恒为 false）。复用 list_installed_games 路径，保证
-        首次启动的 shortcuts.vdf 迁移/校验/appid 修复都生效。
+        仅包含真实可用（available != False）且拥有 Steam shortcut 的记录；
+        外置存储断开或主文件缺失时自动排除，避免 Steam 库标签误显示为可启动 (L10)。
         """
         from installed_games import handle_list_installed_games, installed_games_stamp
         try:
             async with self._installed_appids_lock:
                 stamp = installed_games_stamp()
+                mount_sig = self._media_mount_signature()
+                cache_key = (stamp, mount_sig)
                 cached = self._installed_appids_cache
-                if cached and cached[0] == stamp and cached[1] > time.monotonic():
+                if cached and cached[0] == cache_key and cached[1] > time.monotonic():
                     return _ok({"appids": list(cached[2])})
 
                 result = await handle_list_installed_games(self, _load_steam_shortcuts)
                 games = result.get("data", {}).get("games", []) if result.get("status") == "success" else []
-                ids = sorted({int(game.get("steam_appid", 0) or 0) for game in games} - {0})
+                ids = sorted({
+                    int(game.get("steam_appid", 0) or 0)
+                    for game in games
+                    if game.get("available") is not False
+                } - {0})
                 if stamp is not None and stamp == installed_games_stamp() and result.get("status") == "success":
-                    self._installed_appids_cache = (stamp, time.monotonic() + 15, tuple(ids))
+                    self._installed_appids_cache = (cache_key, time.monotonic() + 15, tuple(ids))
                 return _ok({"appids": ids})
         except Exception as e:
             decky.logger.error("installed_shortcut_appids failed: %s", e)
@@ -4475,24 +5859,90 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         except Exception as exc:
             return {"status": "error", "message": _sanitize_for_socket(str(exc))}
 
-    async def toolbox_storage_overview(self):
+    async def toolbox_storage_overview(self, payload=None):
         from storage_advisor import overview
 
-        def report():
-            home = os.environ.get("DECKY_USER_HOME", os.path.expanduser("~"))
-            settings = self._load_settings_dict()
-            return overview(home, _state_dir(), settings.get("download_path"))
+        data_req = payload if isinstance(payload, dict) else {}
+        force = bool(data_req.get("force", False))
+        home = os.environ.get("DECKY_USER_HOME", os.path.expanduser("~"))
+        settings = self._load_settings_dict()
+        dl_path = settings.get("download_path")
+        state = _state_dir()
+        cache_key = (str(home), str(state), str(dl_path or ""), self._media_mount_signature())
+        now = time.monotonic()
+        cached = getattr(self, "_storage_overview_cache", None)
+        if cached and cached[0] == cache_key:
+            expires_at, last_scan_at, cached_data = cached[1], cached[2], cached[3]
+            if not force and now < expires_at:
+                return _ok({**cached_data, "cached": True})
+            if force and (now - last_scan_at) < 2.0:
+                return _ok({**cached_data, "cached": True, "throttled": True})
 
-        return await self._toolbox_thread(report)
+        def report():
+            data = overview(home, state, dl_path)
+            quarantine_items = []
+            q_root = os.path.join(state, "quarantine")
+            if os.path.isdir(q_root):
+                for entry in os.listdir(q_root):
+                    meta_path = os.path.join(q_root, entry, "meta.json")
+                    if not os.path.isfile(meta_path):
+                        continue
+                    try:
+                        with open(meta_path, "r", encoding="utf-8") as fh:
+                            meta = json.load(fh)
+                        quarantine_items.append({
+                            "quarantine_id": str(meta.get("quarantine_id") or entry),
+                            "appid": str(meta.get("name") or ""),
+                            "original_path": str(meta.get("original_path") or ""),
+                            "size_bytes": int(meta.get("size_bytes") or 0),
+                            "created_at": str(meta.get("created_at") or ""),
+                        })
+                    except Exception:
+                        continue
+                quarantine_items.sort(key=lambda item: item.get("created_at", ""), reverse=True)
+            if isinstance(data, dict) and "quarantine_items" not in data:
+                data["quarantine_items"] = quarantine_items
+            elif isinstance(data, dict) and quarantine_items and not data.get("quarantine_items"):
+                data["quarantine_items"] = quarantine_items
+            return data
+
+        res = await self._toolbox_thread(report)
+        if res.get("status") == "success" and isinstance(res.get("data"), dict):
+            scan_now = time.monotonic()
+            self._storage_overview_cache = (cache_key, scan_now + 15.0, scan_now, dict(res["data"]))
+            return _ok({**res["data"], "cached": False})
+        return res
 
     async def toolbox_storage_clean(self, payload=None):
+        if blocked := self._build_safety_error("存储清理"):
+            return blocked
         from storage_advisor import clean
 
         def cleanup():
             home = os.environ.get("DECKY_USER_HOME", os.path.expanduser("~"))
             return clean(home, _state_dir(), payload or {})
 
+        self._storage_overview_cache = None
         return await self._toolbox_thread(cleanup)
+
+    async def toolbox_storage_quarantine_restore(self, payload=None):
+        if blocked := self._build_safety_error("暂存区还原"):
+            return blocked
+        from storage_advisor import restore_quarantined
+
+        qid = str((payload or {}).get("quarantine_id", "") if isinstance(payload, dict) else "").strip()
+        self._storage_overview_cache = None
+
+        def restore_op():
+            res = restore_quarantined(_state_dir(), qid)
+            restored_path = str(res.get("restored_path", "") or "")
+            file_count = 0
+            if restored_path and os.path.isdir(restored_path):
+                for _root, _dirs, files in os.walk(restored_path):
+                    file_count += len(files)
+            return {"restored": bool(res.get("ok")), "path": restored_path, "files": file_count}
+
+        return await self._toolbox_thread(restore_op)
 
     async def toolbox_discover_emulators(self):
         from emu_discovery import discover
@@ -4528,28 +5978,91 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         return await self._toolbox_thread(scan)
 
     async def _toolbox_snapshots(self, operation, payload):
-        from save_snapshots import create_snapshot, delete_snapshot, discover_games, list_snapshots, restore_snapshot
+        from save_snapshots import (
+            create_snapshot,
+            delete_snapshot,
+            discover_games,
+            export_snapshot,
+            list_snapshots,
+            pin_snapshot,
+            preview_snapshot_restore,
+            rebind_snapshot_game,
+            restore_snapshot,
+        )
+        from installed_games import load_installed_games
 
         try:
             payload = payload or {}
             game_id = payload.get("game_id")
+            if operation == "rebind":
+                source_gid = str(payload.get("source_game_id") or "").strip()
+                target_gid = str(payload.get("target_game_id") or "").strip()
+                if not source_gid or not target_gid:
+                    raise ValueError("source_game_id and target_game_id are required")
+                if blocked := self._build_safety_error("存档快照重绑"):
+                    return blocked
+                if await self._library_game_running(target_gid):
+                    raise ValueError("目标游戏运行中，请先退出后再重绑快照")
+                target_row = next((g for g in load_installed_games() if str(g.get("game_id") or "") == target_gid), None)
+                if not target_row:
+                    raise ValueError("目标游戏记录不存在")
+                return await self._toolbox_thread(
+                    lambda: rebind_snapshot_game(
+                        _state_dir(),
+                        source_gid,
+                        target_row,
+                        snapshot_id=payload.get("snapshot_id"),
+                        confirm=bool(payload.get("confirm", False)),
+                    )
+                )
+
             if (game_id is not None or operation != "list") and (not isinstance(game_id, str) or not game_id):
                 raise ValueError("game_id is required")
+            if operation in ("create", "restore", "delete", "pin"):
+                if blocked := self._build_safety_error("存档快照"):
+                    return blocked
+            if operation in ("create", "restore") and await self._library_game_running(game_id):
+                raise ValueError("游戏运行中，请先退出后再操作存档")
             state = _state_dir()
             if operation == "delete":
                 return await self._toolbox_thread(delete_snapshot, state, game_id, payload.get("snapshot_id"))
+            if operation == "pin":
+                return await self._toolbox_thread(pin_snapshot, state, game_id, payload.get("snapshot_id"), bool(payload.get("pinned", True)))
+            if operation == "export":
+                return await self._toolbox_thread(export_snapshot, state, game_id, payload.get("snapshot_id"), payload.get("dest_dir"))
             base = await asyncio.to_thread(self._install_base)
-            games = await discover_games(base, game_id, restoring=(operation == "restore"))
+            scope = str(payload.get("scope") or "game")
+            games = await discover_games(base, game_id, restoring=(operation in ("restore", "preview")), scope=scope)
             if operation == "list":
                 return await self._toolbox_thread(list_snapshots, state, games)
+            if operation == "preview":
+                return await self._toolbox_thread(preview_snapshot_restore, state, games[game_id], payload.get("snapshot_id"))
             if operation == "create":
-                return await self._toolbox_thread(create_snapshot, state, games[game_id], payload.get("label", ""))
-            return await self._toolbox_thread(restore_snapshot, state, games[game_id], payload.get("snapshot_id"))
+                return await self._toolbox_thread(
+                    lambda: create_snapshot(
+                        state,
+                        games[game_id],
+                        payload.get("label", ""),
+                        pinned=bool(payload.get("pinned", False)),
+                    )
+                )
+            return await self._toolbox_thread(
+                lambda: restore_snapshot(
+                    state,
+                    games[game_id],
+                    payload.get("snapshot_id"),
+                    expected_token=str(payload.get("expected_token") or ""),
+                    allow_platform_scope=bool(payload.get("allow_platform_scope", False)),
+                )
+            )
         except Exception as exc:
             return {"status": "error", "message": _sanitize_for_socket(str(exc))}
 
     async def toolbox_save_snapshot_list(self, payload=None):
         return await self._toolbox_snapshots("list", payload)
+
+    async def toolbox_save_snapshot_preview(self, payload=None):
+        return await self._toolbox_snapshots("preview", payload)
 
     async def toolbox_save_snapshot_create(self, payload=None):
         return await self._toolbox_snapshots("create", payload)
@@ -4560,6 +6073,15 @@ class Plugin(LibraryFeatures, CatalogFeatures):
     async def toolbox_save_snapshot_delete(self, payload=None):
         return await self._toolbox_snapshots("delete", payload)
 
+    async def toolbox_save_snapshot_pin(self, payload=None):
+        return await self._toolbox_snapshots("pin", payload)
+
+    async def toolbox_save_snapshot_export(self, payload=None):
+        return await self._toolbox_snapshots("export", payload)
+
+    async def toolbox_save_snapshot_rebind(self, payload=None):
+        return await self._toolbox_snapshots("rebind", payload)
+
     async def toolbox_check_update(self):
         from self_updater import check_update
 
@@ -4568,7 +6090,68 @@ class Plugin(LibraryFeatures, CatalogFeatures):
     async def toolbox_apply_update(self, payload=None):
         from self_updater import apply_update
 
-        return await self._toolbox_thread(apply_update, _plugin_dir, payload or {})
+        return await self._toolbox_thread(lambda: apply_update(_plugin_dir, payload or {}, state_dir=_state_dir()))
+
+    async def toolbox_backups_list(self):
+        from self_updater import list_update_backups
+
+        def collect():
+            emu_backups = self._emulator_manager().list_backups()
+            upd_backups = list_update_backups(_plugin_dir)
+            return {"backups": [*emu_backups, *upd_backups]}
+
+        return await self._toolbox_thread(collect)
+
+    async def toolbox_backup_delete(self, payload=None):
+        if blocked := self._build_safety_error("清理备份"):
+            return blocked
+        from self_updater import delete_update_backup
+
+        data = payload if isinstance(payload, dict) else {}
+        kind = str(data.get("kind") or "").strip()
+        bid = str(data.get("backup_id") or "").strip()
+        plat = str(data.get("platform") or "").strip()
+
+        def run():
+            if kind == "plugin_update":
+                return delete_update_backup(_plugin_dir, bid)
+            return self._emulator_manager().delete_backup(kind, bid, platform=plat)
+
+        return await self._toolbox_thread(run)
+
+    def _build_safety_error(self, operation: str = "") -> dict | None:
+        from build_info import inspect_runtime_build
+
+        client = getattr(self, "_client_build_info", None) or {}
+        info = inspect_runtime_build(
+            _plugin_dir,
+            frontend_version=str(client.get("frontend_version", "") or ""),
+            frontend_build_id=str(client.get("frontend_build_id", "") or ""),
+        )
+        if info.get("mixed_build"):
+            reasons = "; ".join(info.get("mismatch_reasons") or ["version mismatch"])
+            prefix = f"{operation}: " if operation else ""
+            return _err(f"{prefix}检测到插件前后端或文件版本混装（{reasons}），已暂停高风险操作，请重新安装完整发布包")
+        return None
+
+    async def get_build_info(self, payload=None):
+        from build_info import inspect_runtime_build
+
+        if isinstance(payload, dict):
+            self._client_build_info = {
+                "frontend_version": str(payload.get("frontend_version", "") or ""),
+                "frontend_build_id": str(payload.get("frontend_build_id", "") or ""),
+            }
+        client = getattr(self, "_client_build_info", None) or {}
+        fe_ver = str(client.get("frontend_version", "") or "")
+        fe_bid = str(client.get("frontend_build_id", "") or "")
+        return await self._toolbox_thread(
+            lambda: inspect_runtime_build(
+                _plugin_dir,
+                frontend_version=fe_ver,
+                frontend_build_id=fe_bid,
+            )
+        )
 
     async def toolbox_repair_covers(self, payload=None):
         """补全已安装游戏的封面，并把 Steam 网格图写回本机 grid 目录。"""
@@ -4689,22 +6272,58 @@ class Plugin(LibraryFeatures, CatalogFeatures):
     async def uninstall_emulator(self, payload=None, platform: str = "", emulator_id: str = ""):
         return await self.emulator_remove(payload or {"platform": platform or emulator_id})
 
+    @staticmethod
+    def _import_account_matches(task, directory):
+        intent = task.get("import_intent") or {}
+        original = intent.get("account_dir")
+        return bool(directory and (not intent.get("account_id") or str(intent["account_id"]) == os.path.basename(directory))
+                    and (not original or os.path.realpath(original) == os.path.realpath(directory)))
+
+    async def steam_check_import_account(self, payload=None):
+        task = self._downloads.get(str((payload or {}).get("task_id", "")))
+        current, _ = _resolve_steam_userdata_for_write()
+        if not task or not self._import_account_matches(task, current):
+            return _err("请切回安装时的 Steam 账号后继续")
+        return _ok({"account_id": os.path.basename(current)})
+
     async def steam_finish_import(self, payload=None, task_id: str = "", appid: int = 0):
-        """前端 AddShortcut 完成后回传 appid，后端继续兼容层/封面等配置。"""
+        """前端 AddShortcut 完成后回传 appid：立即落盘编号，配置兼容层/VDF 并异步补齐封面 (B6/B7)。"""
+        from download_queue import sync_task_lifecycle
+        from installed_games import normalize_lsfg_launch_options
+
+        steam_sync_pending = False
         if isinstance(payload, dict):
             task_id = str(payload.get("task_id", task_id) or "")
             appid = int(payload.get("appid", appid) or 0)
-        decky.logger.info("Decky callable: steam_finish_import task_id=%s appid=%s", task_id, appid)
+            steam_sync_pending = bool(payload.get("steam_sync_pending", False))
+        decky.logger.info("Decky callable: steam_finish_import task_id=%s appid=%s pending=%s", task_id, appid, steam_sync_pending)
         if not task_id or not appid:
             return _err("参数不足：需要 task_id 和 appid")
         task = self._downloads.get(task_id)
         if not task:
             return _err(f"任务不存在: {task_id}")
+        current, _ = _resolve_steam_userdata_for_write()
+        if not self._import_account_matches(task, current):
+            return _err("Steam 账号已切换或尚未就绪，已暂停入库")
         task["steam_appid"] = appid
-        task["import_status"] = "applying"
-        decky.logger.info("steam_finish_import: appid=%s set, continuing import", appid)
+        task["steam_imported"] = True
+        intent = dict(task.get("import_intent") or {}) if isinstance(task.get("import_intent"), dict) else {}
+        if intent:
+            intent["assigned_appid"] = appid
+            task["import_intent"] = intent
+        task["import_status"] = "awaiting_steam_sync" if steam_sync_pending else "applying"
+        sync_task_lifecycle(task, bump_revision=True)
+        self._persist_downloads()
+        decky.logger.info("steam_finish_import: appid=%s saved immediately", appid)
 
-        userdata_dir = _find_steam_userdata_dir()
+        userdata_dir, userdata_err = _resolve_steam_userdata_for_write()
+        if not self._import_account_matches(task, userdata_dir):
+            decky.logger.error("steam_finish_import: ambiguous or missing Steam userdata (%s)", userdata_err)
+            task["import_status"] = "failed"
+            task["import_error"] = "检测到多个 Steam 账号或账号未就绪，已暂停修改快捷方式"
+            sync_task_lifecycle(task, bump_revision=True)
+            self._persist_downloads()
+            return _err(task["import_error"])
         steam_id = os.path.basename(userdata_dir)
         shortcuts_path = os.path.join(userdata_dir, "config", "shortcuts.vdf")
         game_id = str(task.get("game_id", ""))
@@ -4717,6 +6336,11 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 platform = str(item.get("platform", "") or "").lower()
                 break
 
+        _st = self._load_settings_dict() if hasattr(self, "_load_settings_dict") else {}
+        lsfg_on = bool(_st.get("lsfg_enabled", True))
+        _home_cfg = os.environ.get("DECKY_USER_HOME", "") or os.path.expanduser("~")
+        _has_lsfg = os.path.isfile(os.path.join(_home_cfg, "lsfg")) or os.path.isfile(os.path.join(_home_cfg, ".local", "lib", "liblsfg-vk.so"))
+
         # 修复：用 classify_game 判定 PC（catalog platform 可能为空，回退 pc 正确）
         try:
             from install_pipeline import classify_game as _cls
@@ -4727,10 +6351,10 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         if is_pc:
             compat_result = _set_shortcut_compat_tool(userdata_dir, appid, DEFAULT_SHORTCUT_COMPAT_TOOL)
             task["compat_tool"] = DEFAULT_SHORTCUT_COMPAT_TOOL
+            task["compat_ok"] = bool(compat_result.get("ok"))
             decky.logger.info("steam_finish_import: compat tool set ok=%s", compat_result.get("ok"))
-            # LSFG：PC 游戏自动加帧生成启动前缀（检测到 ~/lsfg 已安装）
             try:
-                _lsfg_r = _inject_pc_lsfg_prefix(shortcuts_path, appid)
+                _lsfg_r = _inject_pc_lsfg_prefix(shortcuts_path, appid, lsfg_enabled=lsfg_on)
                 if _lsfg_r.get("injected"):
                     decky.logger.info("steam_finish_import: LSFG prefix set for PC appid=%s", appid)
                 else:
@@ -4742,7 +6366,14 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         is_emulator_tool = str(game_id).endswith("_emulator")
         if is_emulator_tool:
             try:
-                _resolve_shortcut_duplicates(shortcuts_path, exe_path, game_title)
+                _resolve_shortcut_duplicates(
+                    shortcuts_path,
+                    exe_path,
+                    game_title,
+                    launch_options=str(task.get("launch_options", "") or ""),
+                    game_id=str(game_id or ""),
+                    managed_appid=int(appid or 0),
+                )
             except Exception:
                 pass
             try:
@@ -4757,29 +6388,19 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             except Exception as e:
                 decky.logger.warning("steam_finish_import: VDF patch failed: %s", e)
 
-        # ROM 游戏：VDF 中修改 AppName 和 LaunchOptions
+        # ROM 游戏：VDF 中修改 AppName 和 LaunchOptions（统一用 normalize_lsfg_launch_options，关闭时不改动原参数）
         launch_opts = str(task.get("launch_options", ""))
         rom_path = str(task.get("rom_path", ""))
-        # ── LSFG / CRT 注入（移植自 v0.6）──
         crt_wrapper_exe = ""
         try:
-            _st = self._load_settings_dict()
-            if launch_opts and bool(_st.get("lsfg_enabled", True)):
-                from crt_filter import lsfg_launch_prefix as _lsfg_prefix
-                # 检测 lsfg 是否安装（~/lsfg 或 liblsfg-vk.so），未装则跳过避免游戏启动失败
-                _home = os.environ.get("DECKY_USER_HOME", "") or os.path.expanduser("~")
-                _has_lsfg = os.path.isfile(os.path.join(_home, "lsfg")) or os.path.isfile(os.path.join(_home, ".local", "lib", "liblsfg-vk.so"))
-                if _has_lsfg:
-                    _prefix = _lsfg_prefix(platform)
-                    if "lsfg" not in launch_opts:
-                        if "%command%" in launch_opts:
-                            _clean_prefix = _prefix.replace("%command%", "").strip()
-                            launch_opts = launch_opts.replace("%command%", f"{_clean_prefix} %command%", 1).strip()
-                        else:
-                            launch_opts = f"{_prefix} {launch_opts}".strip()
-                    decky.logger.info("steam_finish_import: LSFG prefix added platform=%s", platform)
-                else:
-                    decky.logger.info("steam_finish_import: LSFG skipped (lsfg not installed) platform=%s", platform)
+            if launch_opts and not is_pc and not is_emulator_tool:
+                launch_opts = normalize_lsfg_launch_options(
+                    launch_opts,
+                    lsfg_enabled=lsfg_on,
+                    has_lsfg=_has_lsfg,
+                    platform=platform,
+                )
+                task["launch_options"] = launch_opts
             if exe_path and bool(_st.get("emulator_crt_enabled", True)):
                 import crt_filter as _crt
                 if _crt.platform_supported(platform):
@@ -4816,7 +6437,7 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             except Exception as e:
                 decky.logger.warning("steam_finish_import: VDF patch failed: %s", e)
 
-        # 封面
+        # 封面独立异步补齐，绝不阻塞快捷方式提交与库刷新 (L12)
         extract_output = str(task.get("extract_output", ""))
         game_info = {}
         for item in self._catalog_items:
@@ -4825,7 +6446,9 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 break
         self._start_background(self._fetch_and_apply_covers_async(appid, steam_id, game_info, extract_output, task_id))
 
-        return _ok({"appid": appid, "task_id": task_id})
+        sync_task_lifecycle(task)
+        self._persist_downloads()
+        return _ok({"appid": appid, "task_id": task_id, "awaiting_steam_sync": steam_sync_pending})
 
     async def emulator_bootstrap(self, payload=None, platform: str = ""):
         return await self.emulator_configure(payload or {"platform": platform})
@@ -4921,10 +6544,6 @@ class Plugin(LibraryFeatures, CatalogFeatures):
         home = os.path.expanduser("~")
         dl = os.path.join(home, "FreedeckGames", "freedeckInstall")
         inst = os.path.join(home, "FreedeckGames")
-        # 确保默认目录存在
-        for d in (dl, inst):
-            try: os.makedirs(d, exist_ok=True)
-            except Exception: pass
         return {
             "download_path": dl,
             "install_path": inst,
@@ -4938,6 +6557,8 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             "show_freedeck_library_entry": True,
             "screen_off_auto_suspend": False,
             "cloud_save_auto_upload": True,
+            "cloud_save_sync_on_launch": True,
+            "cloud_save_auto_restore_on_install": False,
             "cloud_save_provider": "",
             "emulator_crt_enabled": True,
             "lsfg_enabled": True,
@@ -4963,7 +6584,6 @@ class Plugin(LibraryFeatures, CatalogFeatures):
     def _get_dl_dir(self) -> str:
         s = self._load_settings_dict()
         dl = s.get("download_path") or os.path.join(os.path.expanduser("~"), "FreedeckGames", "freedeckInstall")
-        os.makedirs(dl, exist_ok=True)
         return dl
 
     # ── 设置 ────────────
@@ -5004,22 +6624,57 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             decky.logger.error("get_settings: %s", e)
         return _ok(defaults)
 
+    def _validate_target_dir_mount(self, dir_path: str, setting_key: str) -> str:
+        """校验目标下载/安装目录所属存储设备是否已挂载及卷标是否匹配，异常返回错误说明。"""
+        from storage_advisor import validate_storage_mount_path
+
+        settings = self._load_settings_dict() if hasattr(self, "_load_settings_dict") else {}
+        saved_path = str(settings.get(setting_key, "") or "").strip()
+        expected_vid = ""
+        if saved_path:
+            try:
+                saved_norm = os.path.abspath(os.path.expanduser(saved_path))
+                cand_norm = os.path.abspath(os.path.expanduser(str(dir_path or "")))
+                if os.path.commonpath([saved_norm, cand_norm]) == saved_norm:
+                    expected_vid = str(settings.get(f"{setting_key}_volume_id", "") or "").strip()
+            except Exception:
+                expected_vid = ""
+
+        info = validate_storage_mount_path(str(dir_path or ""), expected_volume_id=expected_vid or None)
+        if info.get("is_removable") and not info.get("mounted"):
+            return "目标外置存储未挂载，已暂停创建目录或写入文件"
+        if info.get("reason") == "volume_mismatch":
+            return "目标存储设备卷标与已保存配置不一致（可能已换卡），请重新确认路径"
+        return ""
+
     async def set_settings(self, payload=None, **kwargs):
-        """保存设置项（合并写入，确保所有键完整）。"""
+        """保存设置项（合并写入，确保所有键完整，并校验显式修改的路径挂载状态）。"""
         try:
             async with self._settings_lock:
+                from storage_advisor import validate_storage_mount_path
+
                 path = self._settings_path()
                 current = self._default_settings()
                 current.update(await asyncio.to_thread(self._read_saved_settings, path) or {})
+                updates: dict = {}
                 if isinstance(payload, dict):
-                    current.update(payload)
-                current.update(kwargs)
+                    updates.update(payload)
+                updates.update(kwargs)
+                current.update(updates)
                 for key in ("download_path", "install_path"):
+                    if key not in updates:
+                        continue
                     val = current.get(key, "")
                     if val and isinstance(val, str):
                         val = os.path.abspath(os.path.expanduser(val))
+                        mount_info = validate_storage_mount_path(val)
+                        if mount_info.get("is_removable") and not mount_info.get("mounted"):
+                            return _err(f"{key} 所在存储卡未挂载，禁止在原挂载点下新建目录")
                         os.makedirs(val, exist_ok=True)
+                        post_info = validate_storage_mount_path(val)
                         current[key] = val
+                        if post_info.get("volume_id"):
+                            current[f"{key}_volume_id"] = str(post_info["volume_id"])
                 _atomic_write_text(path, json.dumps(current, indent=2, ensure_ascii=False))
                 decky.logger.info("set_settings: saved %s (lsfg_enabled=%s)", os.path.basename(path), current.get("lsfg_enabled"))
                 try:
@@ -5033,7 +6688,9 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             return _err(str(e))
 
     async def delete_archive(self, payload=None, file_path: str = "", task_id: str = ""):
-        """安装完成后删除压缩包（依赖 auto_delete_after_install 设置），保护直装 ROM 与未解压文件。"""
+        """安装完成后删除压缩包：锚定任务记录的 download_dir，核验归属、硬链接、其他任务/Steam 引用并返还真实释放统计 (D15)。"""
+        if blocked := self._build_safety_error("删除安装包"):
+            return blocked
         try:
             if isinstance(payload, dict):
                 file_path = payload.get("file_path", file_path)
@@ -5042,16 +6699,23 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 file_path = payload
             task_id = str(task_id or "").strip()
             fp = os.path.realpath(str(file_path or "").strip()) if file_path else ""
-            root = os.path.realpath(self._get_dl_dir())
+            global_root = os.path.realpath(self._get_dl_dir())
 
             task = self._downloads.get(task_id) if task_id else None
             if task is None and fp:
                 for candidate in self._downloads.values():
                     c_file = str(candidate.get("file_path", "") or "").strip()
                     c_rom = str(candidate.get("rom_path", "") or "").strip()
-                    if (c_file and os.path.realpath(c_file) == fp) or (c_rom and os.path.realpath(c_rom) == fp):
+                    ext_paths = [str(p or "").strip() for p in (candidate.get("extracted_archive_paths") or ()) if p]
+                    item_paths = [str(it.get("disk_path", "") or "").strip() for it in (candidate.get("file_items") or ()) if isinstance(it, dict)]
+                    all_cands = [c_file, c_rom, *ext_paths, *item_paths]
+                    if any(p and os.path.realpath(p) == fp for p in all_cands):
                         task = candidate
                         break
+
+            # D15: 若任务记录了其创建时的 download_dir，优先以其作为核验根边界（兼容中途更改全局下载目录）
+            task_dl_dir_raw = str(task.get("download_dir", "") or "").strip() if isinstance(task, dict) else ""
+            root = os.path.realpath(task_dl_dir_raw) if task_dl_dir_raw else global_root
 
             # 保护未经过解压的直装文件（如 direct .iso ROM / AppImage / 未打包 PC 游戏）
             protected_paths: set[str] = set()
@@ -5065,12 +6729,14 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                         protected_paths.add(os.path.realpath(f_p))
 
             if task is not None and task.get("has_extracted_archives") is False:
-                return _ok({"deleted": "", "skipped": "no_extracted_archives"})
+                return _ok({"deleted": "", "freed_bytes": 0, "skipped": "no_extracted_archives"})
 
             if fp and fp in protected_paths:
-                return _ok({"deleted": "", "skipped": "protected_game_file"})
+                return _ok({"deleted": "", "freed_bytes": 0, "skipped": "protected_game_file"})
 
+            from download_queue import authorize_archive_deletion
             from install_pipeline import needs_extraction, _split_archive_base as _pipeline_split_base
+            from installed_games import load_installed_games
 
             def _is_archive_file(path_str: str) -> bool:
                 return needs_extraction(path_str, "pc") or bool(_pipeline_split_base(os.path.basename(path_str)))
@@ -5080,61 +6746,137 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             elif fp:
                 raw_targets = [fp]
             else:
-                return _ok({"deleted": ""})
+                return _ok({"deleted": "", "freed_bytes": 0})
+
+            auth = authorize_archive_deletion(
+                root,
+                task,
+                raw_targets,
+                all_tasks=self._downloads,
+                installed_games=load_installed_games(),
+                shortcuts=_load_steam_shortcuts(),
+                require_task_ownership=bool(task is not None),
+            )
+            skipped = list(auth.get("skipped") or [])
+            allowed = [p for p in (auth.get("allowed") or []) if os.path.realpath(p) not in protected_paths]
+
+            if not allowed and skipped:
+                reasons = [str(item.get("reason") or "") for item in skipped]
+                if len(raw_targets) == 1 and raw_targets[0] == fp and "outside_download_root" in reasons:
+                    return _err("只能删除下载目录内的压缩包")
+                return _ok({
+                    "deleted": "",
+                    "deleted_paths": [],
+                    "freed_bytes": 0,
+                    "skipped": reasons[0] if reasons else "protected",
+                    "skipped_details": skipped,
+                })
 
             deleted_paths: list[str] = []
-            for raw_p in raw_targets:
-                resolved = os.path.realpath(raw_p)
-                if os.path.commonpath([root, resolved]) != root or resolved == root:
-                    if raw_p == fp:
-                        return _err("只能删除下载目录内的压缩包")
-                    continue
-                if resolved in protected_paths:
-                    continue
+            freed_bytes = 0
+            for resolved in allowed:
                 if not _is_archive_file(resolved):
-                    if len(raw_targets) == 1 and raw_p == fp:
+                    if len(raw_targets) == 1 and os.path.realpath(raw_targets[0]) == resolved:
                         return _err("该文件不是安装压缩包")
                     continue
                 if os.path.isfile(resolved):
+                    try:
+                        sz = int(os.stat(resolved).st_size)
+                    except OSError:
+                        sz = 0
                     os.remove(resolved)
+                    freed_bytes += sz
                     deleted_paths.append(resolved)
-                    decky.logger.info("delete_archive: removed %s", resolved)
+                    decky.logger.info("delete_archive: removed %s (%d bytes)", resolved, sz)
 
-            return _ok({"deleted": deleted_paths[0] if deleted_paths else "", "deleted_paths": deleted_paths})
+            if task is not None and task_dl_dir_raw and os.path.isdir(task_dl_dir_raw):
+                dl_real = os.path.realpath(task_dl_dir_raw)
+                parent_real = os.path.dirname(dl_real)
+                if os.path.basename(parent_real) == "_tasks":
+                    try:
+                        if not os.listdir(dl_real):
+                            os.rmdir(dl_real)
+                    except OSError:
+                        pass
+
+            return _ok({
+                "deleted": deleted_paths[0] if deleted_paths else "",
+                "deleted_paths": deleted_paths,
+                "freed_bytes": freed_bytes,
+                "skipped_details": skipped,
+            })
         except Exception as e:
             decky.logger.error("delete_archive: %s", e)
             return _err(str(e))
 
     async def list_media_mounts(self):
-        """列出可用的外部存储挂载点（递归扫描 /run/media）。"""
+        """列出可用的外部存储挂载点（有界扫描 /run/media，避免深遍历与错选内置目录）。"""
         def _scan():
+            from storage_advisor import validate_storage_mount_path
+
             mounts = []
+            seen: set[str] = set()
             base = "/run/media"
             try:
                 if os.path.isdir(base):
-                    for root, dirs, _files in os.walk(base, followlinks=True):
-                        for d in dirs:
-                            mp = os.path.join(root, d)
+                    candidates: list[str] = []
+                    for entry in sorted(os.listdir(base)):
+                        p1 = os.path.join(base, entry)
+                        if not os.path.isdir(p1) or os.path.islink(p1):
+                            continue
+                        candidates.append(p1)
+                        if not os.path.ismount(p1):
                             try:
-                                if os.path.ismount(mp):
-                                    try:
-                                        st = os.statvfs(mp)
-                                        free = st.f_frsize * st.f_bavail
-                                        total = st.f_frsize * st.f_blocks
-                                        mounts.append({"path": mp, "label": d, "free_bytes": free, "total_bytes": total})
-                                    except Exception:
-                                        mounts.append({"path": mp, "label": d, "free_bytes": 0, "total_bytes": 0})
+                                for sub in sorted(os.listdir(p1)):
+                                    p2 = os.path.join(p1, sub)
+                                    if os.path.isdir(p2) and not os.path.islink(p2):
+                                        candidates.append(p2)
                             except Exception:
                                 pass
+                    for mp in candidates:
+                        if mp in seen:
+                            continue
+                        try:
+                            if not os.path.ismount(mp):
+                                continue
+                            seen.add(mp)
+                            info = validate_storage_mount_path(mp)
+                            label = os.path.basename(mp) or mp
+                            try:
+                                st = os.statvfs(mp)
+                                free = st.f_frsize * st.f_bavail
+                                total = st.f_frsize * st.f_blocks
+                            except Exception:
+                                free = 0
+                                total = 0
+                            mounts.append({
+                                "path": mp,
+                                "label": label,
+                                "free_bytes": free,
+                                "total_bytes": total,
+                                "is_removable": True,
+                                "mounted": bool(info.get("mounted", True)),
+                                "volume_id": str(info.get("volume_id", "") or ""),
+                            })
+                        except Exception:
+                            pass
             except Exception:
                 pass
-            # 也把 home 加入
             home = os.path.expanduser("~")
             try:
                 st = os.statvfs(home)
                 free = st.f_frsize * st.f_bavail
                 total = st.f_frsize * st.f_blocks
-                mounts.append({"path": home, "label": "内置存储", "free_bytes": free, "total_bytes": total})
+                home_info = validate_storage_mount_path(home)
+                mounts.append({
+                    "path": home,
+                    "label": "内置存储",
+                    "free_bytes": free,
+                    "total_bytes": total,
+                    "is_removable": False,
+                    "mounted": True,
+                    "volume_id": str(home_info.get("volume_id", "") or ""),
+                })
             except Exception:
                 pass
             return mounts
@@ -5214,8 +6956,78 @@ class Plugin(LibraryFeatures, CatalogFeatures):
 
     # ── 云存档 ─────────────────────────
 
+    async def _resolve_cloud_scope(self, game: dict, scanner=None, *, restoring: bool = False) -> dict:
+        from cloud_save import SaveScanner, resolve_game_save_scope
+        sc = scanner or SaveScanner()
+        base = self._load_settings_dict().get("install_path") or os.path.expanduser("~/FreedeckGames")
+        scope = await resolve_game_save_scope(game, scanner=sc, install_base=base, restoring=restoring)
+        if scope.get("rule_source") == "emulator_platform":
+            # Platform-wide restores require a separate, current preview.
+            import hashlib
+            from installed_games import load_installed_games
+            affected = sorted((str(g.get("game_id")), str(g.get("title") or g.get("game_id")))
+                              for g in load_installed_games() if g.get("platform") == scope.get("platform"))
+            scope["affected_games"] = [title for _, title in affected]
+            from cloud_save import _scan_save_files_with_report
+            report = await asyncio.to_thread(_scan_save_files_with_report, scope["paths"], saves_only=True)
+            inventory = sorted(report["files"].items())
+            scope["platform_token"] = hashlib.sha256(
+                repr((affected, scope["cloud_id"], scope["paths"], inventory)).encode()
+            ).hexdigest()
+            scope["has_rule"] = False
+            scope["reason"] = "共享存档目录，仅支持预览后按整个平台恢复"
+        return scope
+
+    @staticmethod
+    def _is_game_running_for_save(game: dict, install_base: str = "") -> bool:
+        try:
+            from gamewatch import ensure_game_not_running
+            ensure_game_not_running(game, install_base=install_base)
+            return False
+        except Exception:
+            return True
+
+    @staticmethod
+    def _latest_save_mtime(paths: list[str], *, rom_path: str = "", install_dir: str = "") -> float:
+        from cloud_save import _scan_save_files_with_report
+        report = _scan_save_files_with_report(paths, saves_only=True, install_dir=install_dir, rom_path=rom_path)
+        return float(report.get("newest_mtime") or 0.0)
+
+    async def cloud_save_preview(self, payload=None) -> dict:
+        """预览单款或全部已管理游戏的存档规则、筛选范围、总体积与待处理状态 (S15/S16)。"""
+        try:
+            from cloud_save import LocalIndex, SaveScanner, preview_game_save_scope
+            from installed_games import load_installed_games
+
+            target_game_id = str(payload.get("game_id", "") if isinstance(payload, dict) else "").strip()
+            installed = load_installed_games()
+            scanner = SaveScanner()
+            idx = LocalIndex()
+            previews: list[dict] = []
+            for game in installed:
+                gid = str(game.get("game_id", "") or "")
+                if not gid or (target_game_id and gid != target_game_id):
+                    continue
+                scope = await self._resolve_cloud_scope(game, scanner=scanner, restoring=False)
+                if scope.get("platform_token"):
+                    scope = await self._resolve_cloud_scope(game, scanner=scanner, restoring=True)
+                prev = preview_game_save_scope({**scope, "has_rule": bool(scope.get("has_rule") or scope.get("platform_token"))})
+                if scope.get("platform_token"):
+                    prev.update(platform_token=scope["platform_token"], affected_games=scope["affected_games"], has_rule=False)
+                cloud_id = scope.get("cloud_id") or gid
+                state = idx.get_game_state(cloud_id)
+                prev["pending_upload"] = bool(state.get("pending_upload"))
+                prev["has_conflict"] = bool(state.get("pending_confirm"))
+                prev["last_sync_at"] = state.get("last_sync_at", "")
+                previews.append(prev)
+            default_gid = target_game_id or (previews[0]["game_id"] if previews else "")
+            return _ok({"games": previews, "default_game_id": default_gid})
+        except Exception as e:
+            decky.logger.error("cloud_save_preview failed: %s", e)
+            return _err(str(e))
+
     async def cloud_save_upload(self, payload=None) -> dict:
-        """扫描已安装游戏的存档（仅 installed_games.json 中的游戏），按游戏逐个上传。"""
+        """扫描已安装游戏的存档（按统一 PC/ROM 作用域），逐个上传并聚合准确成败明细 (S07/S12/S15)。"""
         if not self._ok:
             return _err("云盘子系统未就绪")
 
@@ -5223,18 +7035,26 @@ class Plugin(LibraryFeatures, CatalogFeatures):
             from cloud_save import CloudSyncEngine, SaveScanner, get_history
             from installed_games import load_installed_games
 
+            target_game_id = str(payload.get("game_id", "") if isinstance(payload, dict) else "").strip()
             installed = load_installed_games()
             if not installed:
                 return _ok({
-                    "uploaded": [], "count": 0,
+                    "uploaded": [],
+                    "count": 0,
+                    "uploaded_count": 0,
+                    "skipped_count": 0,
+                    "conflict_count": 0,
+                    "failed_count": 0,
+                    "failed_files": [],
+                    "details": [],
                     "message": "还没有通过 DeckHarbor 或旧版 NewFreedeck 安装的游戏。",
                     "history": get_history(),
                 })
 
-            # 收集有 platform 字段的模拟器平台集合
-            managed_platforms = {
-                g["platform"] for g in installed
-                if g.get("platform") and g.get("game_type") in ("emulator_rom", "emulator_tool")
+            has_rom_on_plat = {
+                str(g.get("platform") or "").lower()
+                for g in installed
+                if g.get("game_type") == "emulator_rom" and g.get("rom_path") and g.get("platform")
             }
 
             scanner = SaveScanner()
@@ -5242,128 +7062,258 @@ class Plugin(LibraryFeatures, CatalogFeatures):
                 self._session_mgr, self._tianyi,
                 plugin_logger=decky.logger,
             )
-            base = self._load_settings_dict().get("install_path") or os.path.expanduser("~/FreedeckGames")
 
-            emu_saves = await asyncio.to_thread(scanner.scan_all_emulators, install_base=base)
             total_uploaded = 0
+            total_skipped = 0
+            total_conflicts = 0
+            total_failed = 0
+            ok_or_unchanged = 0
             all_results: list[dict] = []
+            failed_files: list[dict] = []
+            details: list[dict] = []
+            seen_cloud_ids: set[str] = set()
 
-            # 模拟器：仅上传 platform 在 installed_games 中有记录的
-            for platform, paths in emu_saves.items():
-                if platform not in managed_platforms:
-                    decky.logger.info("cloud_save_upload: skip %s (not in installed_games)", platform)
-                    continue
-                try:
-                    result = await engine.upload_game(platform, paths)
-                    decky.logger.info("cloud_save_upload: %s -> %s (%d files)",
-                                      platform, result.get("status"), result.get("count", 0))
-                    if result.get("count", 0) > 0:
-                        total_uploaded += result["count"]
-                        all_results.extend(result.get("uploaded", []))
-                except Exception as e:
-                    decky.logger.error("cloud_save_upload: %s failed: %s", platform, e)
-
-            # PC 游戏：仅上传 installed_games.json 中有 install_dir 的游戏
-            from installed_games import load_installed_games
-            from cloud_save import _scan_common_pc_save_paths
-            installed = load_installed_games()
             for game in installed:
-                try:
-                    appid = int(game.get("steam_appid", 0) or 0)
-                    name = str(game.get("title", ""))
-                    install_dir = str(game.get("install_dir", ""))
-                    game_id = str(game.get("game_id", ""))
-                    if not install_dir or not os.path.isdir(install_dir):
-                        continue
-                    pc_paths = _scan_common_pc_save_paths(name, install_dir, appid)
-                    if not pc_paths:
-                        continue
-                    result = await engine.upload_game(game_id, pc_paths)
-                    if result.get("count", 0) > 0:
-                        total_uploaded += result["count"]
-                        all_results.extend(result.get("uploaded", []))
-                except Exception as e:
-                    decky.logger.warning("cloud_save_upload: pc %s failed: %s", game.get("title", ""), e)
+                gid = str(game.get("game_id", "") or "")
+                if not gid or (target_game_id and gid != target_game_id):
+                    continue
+                if (
+                    not target_game_id
+                    and game.get("game_type") in ("emulator_tool", "emulator")
+                    and not game.get("rom_path")
+                    and str(game.get("platform") or "").lower() in has_rom_on_plat
+                ):
+                    continue
 
-            return _ok({
+                scope = await self._resolve_cloud_scope(game, scanner=scanner, restoring=False)
+                if not scope.get("has_rule"):
+                    details.append({
+                        "game_id": gid,
+                        "title": game.get("title", gid),
+                        "status": "skipped_no_rule",
+                        "message": scope.get("reason", "无安全存档规则"),
+                    })
+                    total_skipped += 1
+                    continue
+
+                cloud_id = str(scope.get("cloud_id") or gid)
+                if cloud_id in seen_cloud_ids:
+                    continue
+                seen_cloud_ids.add(cloud_id)
+
+                result = await engine.upload_game(
+                    cloud_id,
+                    scope["paths"],
+                    install_dir=scope.get("install_dir", ""),
+                    rom_path=scope.get("rom_path", ""),
+                    saves_only=True,
+                )
+                st = result.get("status", "")
+                decky.logger.info(
+                    "cloud_save_upload: %s (%s) -> %s (up=%d fail=%d)",
+                    gid, cloud_id, st, int(result.get("count", 0) or 0), int(result.get("failed_count", 0) or 0),
+                )
+                details.append({"game_id": gid, "cloud_id": cloud_id, "title": game.get("title", gid), **result})
+                up_cnt = int(result.get("count", 0) or 0)
+                total_uploaded += up_cnt
+                total_skipped += int(result.get("skipped_count", 0) or 0)
+                total_failed += int(result.get("failed_count", 0) or 0)
+                if result.get("uploaded"):
+                    all_results.extend(result["uploaded"])
+                if result.get("failed_files"):
+                    failed_files.extend(result["failed_files"])
+                if st == "conflict_pending":
+                    total_conflicts += 1
+                elif st in ("ok", "no_change", "no_files", "partial_error"):
+                    ok_or_unchanged += 1
+                elif st in ("offline", "timeout", "error", "auth_error", "corrupt_manifest"):
+                    total_failed = max(total_failed, 1)
+                    if not result.get("failed_files"):
+                        failed_files.append({"name": game.get("title", gid), "error": result.get("message", st)})
+
+            summary_data = {
                 "uploaded": all_results,
                 "count": total_uploaded,
-                "message": f"已上传 {total_uploaded} 个文件",
+                "uploaded_count": total_uploaded,
+                "skipped_count": total_skipped,
+                "conflict_count": total_conflicts,
+                "failed_count": total_failed,
+                "failed_files": failed_files,
+                "details": details,
                 "history": get_history(),
-            })
+            }
+            if total_failed > 0 and total_uploaded == 0 and ok_or_unchanged == 0:
+                first_err = (failed_files[0].get("error") if failed_files else "") or (
+                    next((d.get("message") for d in details if d.get("status") in ("offline", "timeout", "error", "auth_error")), "")
+                ) or "云存档上传失败"
+                return _err(first_err, data={**summary_data, "message": first_err})
+
+            msg = f"已上传 {total_uploaded} 个文件"
+            if total_failed:
+                msg += f"，{total_failed} 个失败"
+            if total_conflicts:
+                msg += f"，{total_conflicts} 款存在待处理冲突"
+            return _ok({**summary_data, "message": msg})
         except Exception as e:
             decky.logger.error("cloud_save_upload failed: %s", e)
             return _err(str(e))
 
     async def cloud_save_download(self, payload=None) -> dict:
-        """从天翼云盘下载存档并恢复（仅 installed_games.json 中的游戏）。"""
+        """从天翼云盘恢复存档（默认单款游戏；多游戏需显式 confirm_batch 并逐项先建本地备份）(S07/S12/S16)。"""
         if not self._ok:
             return _err("云盘子系统未就绪")
+        if blocked := self._build_safety_error("云存档恢复"):
+            return blocked
 
         try:
-            from cloud_save import CloudSyncEngine, SaveScanner, get_history
+            from cloud_save import CloudSyncEngine, SaveScanner, _backup_local_saves, get_history
             from installed_games import load_installed_games
 
             installed = load_installed_games()
             if not installed:
                 return _ok({
-                    "downloaded": [], "count": 0,
+                    "downloaded": [],
+                    "count": 0,
+                    "downloaded_count": 0,
+                    "skipped_count": 0,
+                    "conflict_count": 0,
+                    "failed_count": 0,
+                    "failed_files": [],
+                    "details": [],
                     "message": "还没有通过 DeckHarbor 或旧版 NewFreedeck 安装的游戏。",
                     "history": get_history(),
                 })
 
-            managed_platforms = {
-                g["platform"] for g in installed
-                if g.get("platform") and g.get("game_type") in ("emulator_rom", "emulator_tool")
-            }
+            p = payload if isinstance(payload, dict) else {}
+            target_game_id = str(p.get("game_id", "") or "").strip()
+            confirm_batch = bool(p.get("confirm_batch", False))
+            force_restore = bool(p.get("force", False))
+            root_choices = p.get("root_choices") if isinstance(p.get("root_choices"), dict) else None
+
+            selected_games = [g for g in installed if g.get("game_id") and (not target_game_id or g.get("game_id") == target_game_id)]
+            if target_game_id and not selected_games:
+                return _err(f"未找到已安装游戏: {target_game_id}")
+            if not target_game_id and len(selected_games) > 1 and not confirm_batch:
+                return _err("请先选择单个游戏进行恢复，或在预览受影响目录后确认批量恢复")
 
             scanner = SaveScanner()
             engine = CloudSyncEngine(
                 self._session_mgr, self._tianyi,
                 plugin_logger=decky.logger,
             )
-            base = self._load_settings_dict().get("install_path") or os.path.expanduser("~/FreedeckGames")
 
-            emu_saves = await asyncio.to_thread(scanner.scan_all_emulators, install_base=base)
             total_downloaded = 0
+            total_skipped = 0
+            total_conflicts = 0
+            total_failed = 0
+            ok_or_unchanged = 0
             all_results: list[dict] = []
+            failed_files: list[dict] = []
+            details: list[dict] = []
+            backups: list[dict] = []
+            seen_cloud_ids: set[str] = set()
 
-            # 模拟器：仅恢复 platform 在 installed_games 中有记录的
-            for platform, paths in emu_saves.items():
-                if platform not in managed_platforms:
+            for game in selected_games:
+                gid = str(game.get("game_id", "") or "")
+                scope = await self._resolve_cloud_scope(game, scanner=scanner, restoring=True)
+                if scope.get("platform_token"):
+                    if target_game_id:
+                        if p.get("platform_token") != scope["platform_token"]:
+                            return _err("共享平台存档，请重新预览所有受影响游戏并确认")
+                        base = self._load_settings_dict().get("install_path", "")
+                        if any(self._is_game_running_for_save(other, base) for other in installed
+                               if other.get("platform") == scope.get("platform")):
+                            return _err("请先退出该平台的所有游戏和模拟器")
+                        scope["has_rule"] = True
+                if self._is_game_running_for_save(game, self._load_settings_dict().get("install_path", "")):
+                    return _err("请先退出游戏或模拟器")
+                if not scope.get("has_rule"):
+                    details.append({
+                        "game_id": gid,
+                        "title": game.get("title", gid),
+                        "status": "skipped_no_rule",
+                        "message": scope.get("reason", "无恢复目录规则"),
+                    })
+                    total_skipped += 1
                     continue
-                try:
-                    result = await engine.download_game(platform, paths)
-                    decky.logger.info("cloud_save_download: %s -> %s (%d files)",
-                                      platform, result.get("status"), result.get("count", 0))
-                    if result.get("count", 0) > 0:
-                        total_downloaded += result["count"]
-                        all_results.extend(result.get("downloaded", []))
-                except Exception as e:
-                    decky.logger.error("cloud_save_download: %s failed: %s", platform, e)
 
-            # PC 游戏
-            from installed_games import load_installed_games
-            installed = load_installed_games()
-            for game in installed:
-                try:
-                    game_id = str(game.get("game_id", ""))
-                    install_dir = str(game.get("install_dir", ""))
-                    if not install_dir or not os.path.isdir(install_dir):
-                        continue
-                    result = await engine.download_game(game_id, [install_dir])
-                    if result.get("count", 0) > 0:
-                        total_downloaded += result["count"]
-                        all_results.extend(result.get("downloaded", []))
-                except Exception as e:
-                    decky.logger.warning("cloud_save_download: pc %s failed: %s", game.get("title", ""), e)
+                cloud_id = str(scope.get("cloud_id") or gid)
+                if cloud_id in seen_cloud_ids:
+                    continue
+                seen_cloud_ids.add(cloud_id)
 
-            return _ok({
+                backup_path = ""
+                if scope.get("paths"):
+                    backup_path = await asyncio.to_thread(
+                        _backup_local_saves,
+                        cloud_id,
+                        scope["paths"],
+                        rom_path=scope.get("rom_path", ""),
+                    )
+                    if backup_path:
+                        backups.append({"game_id": gid, "cloud_id": cloud_id, "backup_path": backup_path})
+
+                result = await engine.download_game(
+                    cloud_id,
+                    scope["paths"],
+                    force=force_restore,
+                    install_dir=scope.get("install_dir", ""),
+                    rom_path=scope.get("rom_path", ""),
+                    root_choices=root_choices,
+                )
+                st = result.get("status", "")
+                decky.logger.info(
+                    "cloud_save_download: %s (%s) -> %s (dl=%d fail=%d)",
+                    gid, cloud_id, st, int(result.get("count", 0) or 0), int(result.get("failed_count", 0) or 0),
+                )
+                details.append({
+                    "game_id": gid,
+                    "cloud_id": cloud_id,
+                    "title": game.get("title", gid),
+                    "backup_path": backup_path,
+                    **result,
+                })
+                dl_cnt = int(result.get("count", 0) or 0)
+                total_downloaded += dl_cnt
+                total_skipped += int(result.get("skipped_count", 0) or 0)
+                total_failed += int(result.get("failed_count", 0) or 0)
+                if result.get("downloaded"):
+                    all_results.extend(result["downloaded"])
+                if result.get("failed_files"):
+                    failed_files.extend(result["failed_files"])
+                if st == "conflict":
+                    total_conflicts += 1
+                elif st in ("ok", "no_change", "first_play", "local_newer"):
+                    ok_or_unchanged += 1
+                elif st in ("offline", "timeout", "error", "auth_error", "corrupt_manifest"):
+                    total_failed = max(total_failed, 1)
+                    if not result.get("failed_files"):
+                        failed_files.append({"name": game.get("title", gid), "error": result.get("message", st)})
+
+            summary_data = {
                 "downloaded": all_results,
                 "count": total_downloaded,
-                "message": f"已恢复 {total_downloaded} 个文件",
+                "downloaded_count": total_downloaded,
+                "skipped_count": total_skipped,
+                "conflict_count": total_conflicts,
+                "failed_count": total_failed,
+                "failed_files": failed_files,
+                "backups": backups,
+                "details": details,
                 "history": get_history(),
-            })
+            }
+            if total_failed > 0 and total_downloaded == 0 and ok_or_unchanged == 0:
+                first_err = (failed_files[0].get("error") if failed_files else "") or (
+                    next((d.get("message") for d in details if d.get("status") in ("offline", "timeout", "error", "auth_error", "corrupt_manifest")), "")
+                ) or "云存档恢复失败"
+                return _err(first_err, data={**summary_data, "message": first_err})
+
+            msg = f"已恢复 {total_downloaded} 个文件"
+            if total_failed:
+                msg += f"，{total_failed} 个失败"
+            if total_conflicts:
+                msg += f"，{total_conflicts} 款存在冲突需手动处理"
+            return _ok({**summary_data, "message": msg})
         except Exception as e:
             decky.logger.error("cloud_save_download failed: %s", e)
             return _err(str(e))
@@ -5379,242 +7329,441 @@ class Plugin(LibraryFeatures, CatalogFeatures):
     # ── 云存档 自动同步 ─────────────────
 
     async def cloud_save_sync_on_launch(self, payload=None) -> dict:
-        """游戏启动时执行下载同步。
-
-        参数: { appid: int }
-        通过 installed_games.json 反查 game_id + install_dir。
-        不在 JSON 中的游戏直接忽略（返回 not_managed）。
-        """
+        """启动前/启动时云存档核验。支持 game_id 或 appid，插件启动前允许空目录恢复，外部 Steam 启动运行中仅标记确认不覆盖 (S07/S10/S13)。"""
         if not self._ok:
             return _err("云盘子系统未就绪")
 
-        appid = int(payload.get("appid", 0) or 0) if isinstance(payload, dict) else 0
-        if not appid:
-            return _err("appid required")
+        p = payload if isinstance(payload, dict) else {}
+        game_id_arg = str(p.get("game_id", "") or "").strip()
+        appid = int(p.get("appid", 0) or 0)
+        source = str(p.get("source", "plugin_prelaunch") or "plugin_prelaunch")
+        explicit_allow = p.get("allow_live_overwrite")
+        if not game_id_arg and not appid:
+            return _err("game_id or appid required")
 
-        from installed_games import find_by_appid
-        game = find_by_appid(appid)
+        from installed_games import find_by_appid, find_by_game_id
+        game = find_by_game_id(game_id_arg) if game_id_arg else None
+        if not game and appid:
+            game = find_by_appid(appid)
         if not game:
             return _ok({"status": "not_managed", "message": "非插件安装的游戏"})
 
         game_id = str(game.get("game_id", ""))
-        install_dir = str(game.get("install_dir", ""))
-        if not install_dir or not os.path.isdir(install_dir):
-            return _ok({"status": "not_installed", "message": "安装目录不存在"})
-
+        title = str(game.get("title") or game.get("title_zh") or game_id)
         try:
-            from cloud_save import CloudSyncEngine, SaveScanner
+            from cloud_save import CloudSyncEngine, LocalIndex, SaveScanner
 
             scanner = SaveScanner()
-            engine = CloudSyncEngine(
-                self._session_mgr, self._tianyi, plugin_logger=decky.logger,
-            )
+            scope = await self._resolve_cloud_scope(game, scanner=scanner, restoring=True)
+            if not scope.get("has_rule"):
+                return _ok({
+                    "status": "no_paths",
+                    "game_id": game_id,
+                    "message": scope.get("reason", "无安全存档规则，跳过自动同步"),
+                })
 
-            # v0.34.9 fix: 不再把 install_dir 本体当存档路径（游戏本体 .exe/.dll 不是存档，
-            # 会污染比对导致永远 conflict）。只扫 compatdata 存档路径 + 安装目录下真实 save 子目录。
-            local_paths: list[str] = []
+            cloud_id = str(scope.get("cloud_id") or game_id)
+            local_paths = scope["paths"]
+            install_dir = scope.get("install_dir", "")
+            rom_path = scope.get("rom_path", "")
             base = self._load_settings_dict().get("install_path") or os.path.expanduser("~/FreedeckGames")
+            engine = CloudSyncEngine(self._session_mgr, self._tianyi, plugin_logger=decky.logger)
 
-            # 模拟器：platform 匹配
-            emu_saves = await asyncio.to_thread(scanner.scan_all_emulators, install_base=base)
-            for platform, paths in emu_saves.items():
-                if game_id == platform or game_id.startswith(f"emu:{platform}"):
-                    local_paths.extend(paths)
+            running_now = source == "gamewatch" or self._is_game_running_for_save(game, install_base=base)
+            allow_live_overwrite = (False if explicit_allow is False else (not running_now and source != "gamewatch"))
+            pre_mtime = self._latest_save_mtime(local_paths, rom_path=rom_path, install_dir=install_dir)
 
-            # 修复：PC 游戏真实存档在 compatdata
-            try:
-                from cloud_save import _scan_common_pc_save_paths
-                pc_paths = _scan_common_pc_save_paths(
-                    str(game.get("title", "")), install_dir, appid,
-                )
-                local_paths.extend(pc_paths)
-            except Exception as e:
-                decky.logger.warning("cloud_save pc_paths scan failed (launch): %s", e)
-
-            decky.logger.info("cloud_save_sync_on_launch: %s local_paths=%s", game_id, local_paths)
-
-            # 网络检查（仅诊断日志，不阻断）
-            try:
-                import aiohttp
-                from cloud._utils import steamos_ssl_context
-                async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=steamos_ssl_context())) as s:
-                    async with s.get("https://cloud.189.cn", timeout=aiohttp.ClientTimeout(total=5)) as _:
-                        pass
-                decky.logger.info("cloud_save netcheck ok (launch)")
-            except Exception as e:
-                decky.logger.warning("cloud_save netcheck fail (launch, continue): %s", e)
-
-            # 先检测差异（不执行下载）
-            detect = await engine.detect_update(game_id, local_paths)
+            decky.logger.info("cloud_save_sync_on_launch: %s (%s) source=%s paths=%s", game_id, cloud_id, source, local_paths)
+            detect = await engine.detect_update(cloud_id, local_paths, install_dir=install_dir, rom_path=rom_path)
             status = detect.get("status")
+            post_mtime = self._latest_save_mtime(local_paths, rom_path=rom_path, install_dir=install_dir)
+            wrote_during_check = post_mtime > pre_mtime and pre_mtime >= 0 and post_mtime > 0
 
-            # 需要覆盖的情况
+            idx = LocalIndex()
+            pending_retry = idx.is_pending(cloud_id)
+            pending = idx.get_confirm(cloud_id)
+            if pending:
+                return _ok({**pending, "status": "conflict", "game_id": game_id, "cloud_id": cloud_id,
+                            "title": title, "pending_upload": pending_retry})
+            if source == "post_install" and pending_retry:
+                return _ok({"status": "pending_upload", "game_id": game_id, "cloud_id": cloud_id,
+                            "pending_upload": True})
+
+            # 网络离线 / 超时 / 清单异常：严格保留本地当前状态与待传队列，绝不伪造 first_play (S11/S13)
+            if status in ("offline", "timeout", "corrupt_manifest", "auth_error", "error"):
+                return _ok({
+                    **detect,
+                    "game_id": game_id,
+                    "cloud_id": cloud_id,
+                    "pending_upload": pending_retry,
+                })
+
             if status in ("cloud_newer", "conflict"):
-                # 本地完全无存档（首次/新设备）→ 云端直接覆盖，不弹窗
-                if detect.get("local_count", 1) == 0:
-                    dl = await engine.download_game(game_id, local_paths, force=True)
-                    decky.logger.info(
-                        "cloud_save_sync_on_launch: %s -> auto_download %s",
-                        game_id, dl.get("status"),
+                # 本地无任何有效存档 + 非外部运行中 + 未发生并发写盘 → 安全自动恢复
+                can_auto_apply = (
+                    status == "cloud_newer"
+                    and not pending_retry
+                    and detect.get("local_count", 1) == 0
+                    and allow_live_overwrite
+                    and not wrote_during_check
+                    and not self._is_game_running_for_save(game, install_base=base)
+                )
+                if can_auto_apply:
+                    if blocked := self._build_safety_error("云存档自动恢复"):
+                        return blocked
+                    dl = await engine.download_game(
+                        cloud_id,
+                        local_paths,
+                        force=True,
+                        install_dir=install_dir,
+                        rom_path=rom_path,
                     )
+                    if dl.get("status") in ("offline", "timeout", "error", "auth_error", "corrupt_manifest"):
+                        return _ok({
+                            **dl,
+                            "game_id": game_id,
+                            "cloud_id": cloud_id,
+                        })
+                    decky.logger.info("cloud_save_sync_on_launch: %s -> auto_downloaded", game_id)
                     return _ok({
                         "status": "auto_downloaded",
+                        "game_id": game_id,
+                        "cloud_id": cloud_id,
+                        "count": dl.get("count", 0),
+                        "last_sync_at": dl.get("last_sync_at", ""),
                         "message": dl.get("message", "已从云端恢复存档"),
                     })
-                # 本地有存档 → 挂起确认（不静默覆盖）
-                from cloud_save import LocalIndex
-                idx = LocalIndex()
+
+                confirm_reason = "game_running" if (not allow_live_overwrite or wrote_during_check) else status
                 idx.mark_confirm(
-                    game_id, status,
+                    cloud_id,
+                    status if status == "conflict" else ("running_conflict" if confirm_reason == "game_running" else status),
                     cloud_files=detect.get("cloud_files", []),
                     local_files=detect.get("local_files", []),
-                )
-                decky.logger.info(
-                    "cloud_save_sync_on_launch: %s -> need_confirm(%s)",
-                    game_id, status,
+                    local_timestamp=str(detect.get("local_timestamp") or ""),
+                    cloud_timestamp=str(detect.get("cloud_timestamp") or ""),
+                    cloud_device=str(detect.get("cloud_device") or ""),
+                    local_summary=str(detect.get("local_summary") or ""),
+                    cloud_summary=str(detect.get("cloud_summary") or ""),
+                    reason=confirm_reason,
                 )
                 return _ok({
                     "status": "need_confirm",
                     "confirm_type": status,
+                    "deferred": confirm_reason == "game_running",
+                    "reason": confirm_reason,
                     "game_id": game_id,
+                    "cloud_id": cloud_id,
+                    "title": title,
                     "cloud_files": detect.get("cloud_files", []),
                     "local_files": detect.get("local_files", []),
-                    "message": detect.get("message", "云端存档待确认"),
+                    "local_timestamp": detect.get("local_timestamp", ""),
+                    "cloud_timestamp": detect.get("cloud_timestamp", ""),
+                    "cloud_device": detect.get("cloud_device", ""),
+                    "local_summary": detect.get("local_summary", ""),
+                    "cloud_summary": detect.get("cloud_summary", ""),
+                    "last_sync_at": detect.get("last_sync_at", ""),
+                    "message": (
+                        "游戏已开始运行，为避免覆盖写入只记录待处理冲突"
+                        if confirm_reason == "game_running"
+                        else detect.get("message", "云端存档待确认")
+                    ),
                 })
 
-            # 本地更新 / 无变化 / 云端无存档 → 跳过覆盖
+            # 若之前离线留有 pending_upload，且重连检查确认是 local_newer / first_play，可按需保留待传或返还重连比较状态 (S13)
+            if status in ("local_newer", "first_play") and pending_retry and p.get("flush_pending"):
+                up = await engine.upload_game(cloud_id, local_paths, install_dir=install_dir, rom_path=rom_path, saves_only=True)
+                return _ok({**up, "game_id": game_id, "cloud_id": cloud_id, "reconnected_retry": True})
+
+            if status == "no_change" and pending_retry:
+                idx.clear_pending(cloud_id)
+
             decky.logger.info("cloud_save_sync_on_launch: %s -> %s", game_id, status)
-            return _ok(detect)
+            return _ok({**detect, "game_id": game_id, "cloud_id": cloud_id, "pending_upload": idx.is_pending(cloud_id)})
         except Exception as e:
             decky.logger.error("cloud_save_sync_on_launch failed: %s", e)
             return _err(str(e))
 
     async def cloud_save_sync_on_exit(self, payload=None) -> dict:
-        """游戏退出时执行上传同步。
-
-        参数: { appid: int }
-        通过 installed_games.json 反查 game_id + install_dir。
-        """
+        """游戏退出时执行上传同步：先与云端比对避免盲传覆盖，冲突自动锁止，离线保留重试队列 (S07/S11/S13/S14)。"""
         if not self._ok:
             return _err("云盘子系统未就绪")
 
-        appid = int(payload.get("appid", 0) or 0) if isinstance(payload, dict) else 0
-        if not appid:
-            return _err("appid required")
+        p = payload if isinstance(payload, dict) else {}
+        game_id_arg = str(p.get("game_id", "") or "").strip()
+        appid = int(p.get("appid", 0) or 0)
+        if not game_id_arg and not appid:
+            return _err("game_id or appid required")
 
-        from installed_games import find_by_appid
-        game = find_by_appid(appid)
+        from installed_games import find_by_appid, find_by_game_id
+        game = find_by_game_id(game_id_arg) if game_id_arg else None
+        if not game and appid:
+            game = find_by_appid(appid)
         if not game:
             return _ok({"status": "not_managed", "message": "非插件安装的游戏"})
 
         game_id = str(game.get("game_id", ""))
-        install_dir = str(game.get("install_dir", ""))
-        if not install_dir or not os.path.isdir(install_dir):
-            return _ok({"status": "not_installed", "message": "安装目录不存在"})
-
+        title = str(game.get("title") or game.get("title_zh") or game_id)
         try:
-            from cloud_save import CloudSyncEngine, SaveScanner, LocalIndex
+            from cloud_save import CloudSyncEngine, LocalIndex, SaveScanner
 
             scanner = SaveScanner()
-            engine = CloudSyncEngine(
-                self._session_mgr, self._tianyi, plugin_logger=decky.logger,
-            )
+            scope = await self._resolve_cloud_scope(game, scanner=scanner, restoring=False)
+            if not scope.get("has_rule"):
+                return _ok({
+                    "status": "no_paths",
+                    "game_id": game_id,
+                    "message": scope.get("reason", "未找到有效存档规则，跳过退出上传"),
+                })
 
-            # v0.34.9 fix: 不再把 install_dir 本体当存档路径（游戏本体 .exe/.dll 不是存档，
-            # 会污染比对导致永远 conflict）。只扫 compatdata 存档路径 + 安装目录下真实 save 子目录。
-            base = self._load_settings_dict().get("install_path") or os.path.expanduser("~/FreedeckGames")
-            local_paths: list[str] = []
-            emu_saves = await asyncio.to_thread(scanner.scan_all_emulators, install_base=base)
-            for platform, paths in emu_saves.items():
-                if game_id == platform or game_id.startswith(f"emu:{platform}"):
-                    local_paths.extend(paths)
+            cloud_id = str(scope.get("cloud_id") or game_id)
+            local_paths = scope["paths"]
+            install_dir = scope.get("install_dir", "")
+            rom_path = scope.get("rom_path", "")
+            idx = LocalIndex()
+            engine = CloudSyncEngine(self._session_mgr, self._tianyi, plugin_logger=decky.logger)
 
-            # 修复：PC 游戏真实存档在 compatdata，必须用正确扫描路径（作者原版只扫 install_dir = 传错目录）
-            try:
-                from cloud_save import _scan_common_pc_save_paths
-                pc_paths = _scan_common_pc_save_paths(
-                    str(game.get("title", "")), install_dir, appid,
+            # 若已存在待确认冲突，立即止损不上传
+            if pending_confirm := idx.get_confirm(cloud_id):
+                return _ok({
+                    "status": "conflict_pending",
+                    "blocked": True,
+                    "game_id": game_id,
+                    "cloud_id": cloud_id,
+                    "confirm": pending_confirm,
+                    "message": "存在待确认的存档冲突，已暂停自动上传",
+                })
+
+            # 退出前比对两端版本（离线时保留待传队列；远端同时有他人改动时转入冲突等待确认）(S13/E7)
+            detect = await engine.detect_update(cloud_id, local_paths, install_dir=install_dir, rom_path=rom_path)
+            d_status = detect.get("status")
+            if d_status in ("offline", "timeout", "corrupt_manifest", "auth_error", "error"):
+                idx.mark_pending(cloud_id, reason=d_status, last_error=detect.get("message", ""))
+                return _ok({
+                    "status": d_status,
+                    "count": 0,
+                    "pending_upload": True,
+                    "game_id": game_id,
+                    "cloud_id": cloud_id,
+                    "last_sync_at": detect.get("last_sync_at", ""),
+                    "message": f"网络异常，已保存待上传队列（{detect.get('message', d_status)}）",
+                })
+
+            if d_status in ("conflict", "cloud_newer"):
+                idx.mark_confirm(
+                    cloud_id,
+                    "conflict" if d_status == "conflict" else "cloud_newer",
+                    cloud_files=detect.get("cloud_files", []),
+                    local_files=detect.get("local_files", []),
+                    local_timestamp=str(detect.get("local_timestamp") or ""),
+                    cloud_timestamp=str(detect.get("cloud_timestamp") or ""),
+                    cloud_device=str(detect.get("cloud_device") or ""),
+                    local_summary=str(detect.get("local_summary") or ""),
+                    cloud_summary=str(detect.get("cloud_summary") or ""),
+                    reason="remote_changed_before_exit",
                 )
-                local_paths.extend(pc_paths)
-            except Exception as e:
-                decky.logger.warning("cloud_save pc_paths scan failed: %s", e)
+                return _ok({
+                    "status": "conflict_pending",
+                    "blocked": True,
+                    "conflict_type": d_status,
+                    "game_id": game_id,
+                    "cloud_id": cloud_id,
+                    "title": title,
+                    "message": "检测到云端也有更新，已暂停自动上传并保留冲突供选择",
+                })
 
-            # 网络检查（仅诊断日志，不阻断：误判 offline 会阻断自动上传）
-            try:
-                import aiohttp
-                from cloud._utils import steamos_ssl_context
-                async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=steamos_ssl_context())) as s:
-                    async with s.get("https://cloud.189.cn", timeout=aiohttp.ClientTimeout(total=5)) as _:
-                        pass
-                decky.logger.info("cloud_save netcheck ok")
-            except Exception as e:
-                decky.logger.warning("cloud_save netcheck fail (continue anyway): %s", e)
+            if d_status == "no_change":
+                idx.clear_pending(cloud_id)
+                return _ok({
+                    "status": "no_change",
+                    "count": 0,
+                    "game_id": game_id,
+                    "cloud_id": cloud_id,
+                    "last_sync_at": detect.get("last_sync_at", ""),
+                    "message": "存档无变更",
+                })
 
-            decky.logger.info("cloud_save_sync_on_exit: %s local_paths=%s", game_id, local_paths)
-            result = await engine.upload_game(game_id, local_paths)
+            result = await engine.upload_game(
+                cloud_id,
+                local_paths,
+                install_dir=install_dir,
+                rom_path=rom_path,
+                saves_only=True,
+            )
             decky.logger.info("cloud_save_sync_on_exit: %s -> %s (%s)", game_id, result.get("status"), result)
-            # 真离线/失败 → 标记待上传（下次启动补传）
-            if result.get("status") in ("error", "offline"):
-                try:
-                    index.mark_pending(game_id)
-                except Exception:
-                    pass
-            return _ok(result)
+            return _ok({**result, "game_id": game_id, "cloud_id": cloud_id})
         except Exception as e:
             decky.logger.error("cloud_save_sync_on_exit failed: %s", e)
             return _err(str(e))
 
     async def cloud_save_resolve_conflict(self, payload=None) -> dict:
-        """解决存档冲突。
-
-        参数: {game_id: str, choice: "use_cloud" | "keep_local"}
-        """
+        """解决存档冲突：使用统一 PC/ROM 存档作用域，先建立可逆备份，校验写入成功后才清除待办 (S05/S06)。"""
         if not self._ok:
             return _err("云盘子系统未就绪")
+        if blocked := self._build_safety_error("解决存档冲突"):
+            return blocked
 
         try:
-            game_id = str(payload.get("game_id", "") if isinstance(payload, dict) else "")
-            choice = str(payload.get("choice", "") if isinstance(payload, dict) else "")
+            p = payload if isinstance(payload, dict) else {}
+            game_id = str(p.get("game_id", "") or "").strip()
+            choice = str(p.get("choice", "") or "").strip()
+            root_choices = p.get("root_choices") if isinstance(p.get("root_choices"), dict) else None
 
             if not game_id or not choice:
                 return _err("game_id and choice required")
 
             from cloud_save import CloudSyncEngine, SaveScanner
+            from installed_games import find_by_game_id, load_installed_games
 
             scanner = SaveScanner()
-            engine = CloudSyncEngine(
-                self._session_mgr, self._tianyi, plugin_logger=decky.logger,
+            engine = CloudSyncEngine(self._session_mgr, self._tianyi, plugin_logger=decky.logger)
+
+            game = find_by_game_id(game_id)
+            if not game:
+                # 兼容平台级冲突 key
+                for row in load_installed_games():
+                    if str(row.get("platform") or "").lower() == game_id.lower() and not row.get("rom_path"):
+                        game = row
+                        break
+
+            if game:
+                scope = await self._resolve_cloud_scope(game, scanner=scanner, restoring=True)
+                if not scope.get("has_rule") or self._is_game_running_for_save(game, self._load_settings_dict().get("install_path", "")):
+                    return _err("请先退出游戏，并确认存档仅属于此游戏")
+                local_paths = scope.get("paths") or []
+                install_dir = scope.get("install_dir", "")
+                rom_path = scope.get("rom_path", "")
+                cloud_id = str(scope.get("cloud_id") or game_id)
+            else:
+                return _err("无法确认存档归属，请先重新关联游戏")
+
+            result = await engine.resolve_conflict(
+                cloud_id,
+                choice,
+                local_paths,
+                force=True,
+                install_dir=install_dir,
+                rom_path=rom_path,
+                root_choices=root_choices,
             )
+            decky.logger.info("cloud_save_resolve_conflict: %s (%s) -> %s resolved=%s", game_id, cloud_id, choice, result.get("resolved"))
+            if result.get("status") != "ok":
+                return _err(str(result.get("message") or "解决冲突失败"), data=result)
 
-            local_paths: list[str] = []
-            base = self._load_settings_dict().get("install_path") or os.path.expanduser("~/FreedeckGames")
-            emu_saves = await asyncio.to_thread(scanner.scan_all_emulators, install_base=base)
-            for platform, paths in emu_saves.items():
-                if game_id == platform or game_id.startswith(f"emu:{platform}"):
-                    local_paths.extend(paths)
-
-            from cloud_save import LocalIndex
-            idx = LocalIndex()
-
-            result = await engine.resolve_conflict(game_id, choice, local_paths, force=True)
-            decky.logger.info("cloud_save_resolve_conflict: %s -> %s", game_id, choice)
-
-            # 已处理，清除挂起确认
-            idx.clear_confirm(game_id)
-
-            return _ok({**result, "pending_cleared": True})
+            return _ok({**result, "game_id": game_id, "cloud_id": cloud_id, "pending_cleared": bool(result.get("resolved"))})
         except Exception as e:
             decky.logger.error("cloud_save_resolve_conflict failed: %s", e)
             return _err(str(e))
 
     async def cloud_save_get_pending(self, payload=None) -> dict:
-        """返回所有待确认的云存档任务。"""
+        """返回所有待确认冲突、待重传任务及可恢复本地冲突备份（包含时间、设备、文件数等摘要）(S05/S13)。"""
         try:
-            from cloud_save import LocalIndex
+            from cloud_save import LocalIndex, SaveScanner, _scan_save_files_with_report, list_conflict_backups
+            from installed_games import load_installed_games
+
             idx = LocalIndex()
-            return _ok({"pending": idx.get_all_confirms()})
+            raw_confirms = idx.get_all_confirms()
+            installed = {str(g.get("game_id") or ""): g for g in load_installed_games() if g.get("game_id")}
+            scanner = SaveScanner()
+            enriched_pending: dict[str, dict] = {}
+            pending_list: list[dict] = []
+
+            for gid, entry in raw_confirms.items():
+                game = installed.get(gid)
+                title = str((game or {}).get("title") or (game or {}).get("title_zh") or gid)
+                platform = str((game or {}).get("platform") or ("pc" if game else "")).lower()
+                state = idx.get_game_state(gid)
+                local_count = len(entry.get("local_files") or [])
+                local_ts = str(entry.get("local_timestamp") or "")
+                local_summary = str(entry.get("local_summary") or "")
+                if game:
+                    try:
+                        scope = await self._resolve_cloud_scope(game, scanner=scanner, restoring=False)
+                        if scope.get("paths"):
+                            rep = await asyncio.to_thread(
+                                _scan_save_files_with_report,
+                                scope["paths"],
+                                saves_only=True,
+                                install_dir=scope.get("install_dir", ""),
+                                rom_path=scope.get("rom_path", ""),
+                            )
+                            local_count = max(local_count, int(rep.get("file_count", 0) or 0))
+                            if rep.get("newest_timestamp"):
+                                local_ts = rep["newest_timestamp"]
+                            if rep.get("file_count"):
+                                local_summary = f"{rep['file_count']} 个文件（{rep.get('total_bytes', 0)} B）"
+                    except Exception:
+                        pass
+
+                item = {
+                    **entry,
+                    "game_id": gid,
+                    "title": title,
+                    "platform": platform,
+                    "cloud_count": len(entry.get("cloud_files") or []),
+                    "local_count": local_count,
+                    "local_timestamp": local_ts,
+                    "local_summary": local_summary or f"{local_count} 个文件",
+                    "cloud_summary": str(entry.get("cloud_summary") or f"{len(entry.get('cloud_files') or [])} 个文件"),
+                    "last_sync_at": state.get("last_sync_at", ""),
+                }
+                enriched_pending[gid] = item
+                pending_list.append(item)
+
+            pending_uploads_raw = idx.get_all_pending_uploads()
+            pending_uploads: list[dict] = []
+            for gid, pu in pending_uploads_raw.items():
+                game = installed.get(gid)
+                pending_uploads.append({
+                    **pu,
+                    "title": str((game or {}).get("title") or (game or {}).get("title_zh") or gid),
+                    "platform": str((game or {}).get("platform") or ""),
+                })
+
+            return _ok({
+                "pending": enriched_pending,
+                "pending_list": pending_list,
+                "default_game_id": pending_list[0]["game_id"] if pending_list else "",
+                "pending_uploads": pending_uploads,
+                "backups": list_conflict_backups(),
+            })
         except Exception as e:
             decky.logger.error("cloud_save_get_pending failed: %s", e)
+            return _err(str(e))
+
+    async def cloud_save_backups_list(self, payload=None) -> dict:
+        """列出冲突解决/批量恢复生成的本地可逆备份。"""
+        try:
+            from cloud_save import list_conflict_backups
+            game_id = str(payload.get("game_id", "") if isinstance(payload, dict) else "").strip()
+            return _ok({"backups": list_conflict_backups(game_id)})
+        except Exception as e:
+            return _err(str(e))
+
+    async def cloud_save_backup_restore(self, payload=None) -> dict:
+        """将冲突处理前保留的本地备份恢复回原始存档槽位。"""
+        if blocked := self._build_safety_error("恢复云存档冲突备份"):
+            return blocked
+        try:
+            from cloud_save import restore_conflict_backup
+            backup_path = str(payload.get("backup_path", "") if isinstance(payload, dict) else "").strip()
+            if not backup_path:
+                return _err("backup_path required")
+            from installed_games import load_installed_games
+            def guard(ids):
+                games = load_installed_games()
+                for gid in ids:
+                    matches = [g for g in games if g.get("game_id") == gid or g.get("platform") == gid]
+                    if not matches:
+                        raise ValueError("未能确认备份所属游戏，请先重新关联")
+                    for game in matches:
+                        if self._is_game_running_for_save(game, self._load_settings_dict().get("install_path", "")):
+                            raise ValueError("请先退出游戏或模拟器")
+            res = await asyncio.to_thread(restore_conflict_backup, backup_path, before_commit=guard)
+            if res.get("status") != "ok":
+                return _err(str(res.get("message") or "备份恢复失败"))
+            return _ok(res)
+        except Exception as e:
             return _err(str(e))
 
     async def sync_diag_report(self, payload=None) -> dict:

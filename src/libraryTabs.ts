@@ -206,6 +206,10 @@ export function getInstalledVersion(): number {
   return installedVersion;
 }
 
+export function isInstalledShortcutApp(appid: number): boolean {
+  return nfInstalledAppIds.has(appid);
+}
+
 export function onInstalledChanged(cb: () => void): () => void {
   installedListeners.add(cb);
   return () => { installedListeners.delete(cb); };
@@ -215,8 +219,17 @@ export function onInstalledChanged(cb: () => void): () => void {
 export async function refreshInstalledAppIds(): Promise<void> {
   try {
     const resp = await installedShortcutAppIds();
-    const raw = (resp as { data?: { appids?: number[] } })?.data?.appids;
-    const appids = Array.isArray(raw) ? raw : [];
+    const parsed = resp as { status?: string; data?: { appids?: unknown } } | null | undefined;
+    if (!parsed || (parsed.status !== undefined && parsed.status !== "success")) {
+      console.warn("[NewFreedeck] refreshInstalledAppIds skipped non-success response, preserving tabs");
+      return;
+    }
+    const raw = parsed.data?.appids;
+    if (!Array.isArray(raw)) {
+      console.warn("[NewFreedeck] refreshInstalledAppIds received invalid payload, preserving tabs");
+      return;
+    }
+    const appids = raw as number[];
     const next = new Set<number>();
     for (const n of appids) {
       const id = Number(n);

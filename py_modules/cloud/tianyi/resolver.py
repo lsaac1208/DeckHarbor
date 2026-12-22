@@ -117,6 +117,7 @@ async def resolve_share(
                     name=direct_file["fileName"],
                     size_bytes=direct_file["fileSize"],
                     is_directory=direct_file.get("isFolder", False),
+                    remote_revision=str(direct_file.get("md5") or direct_file.get("lastOpTime") or ""),
                 )
             ]
         else:
@@ -349,6 +350,7 @@ async def _list_files(
                     size_bytes=int(entry.get("fileSize", entry.get("size", 0)) or 0),
                     is_directory=is_dir,
                     path=raw_path,
+                    remote_revision=str(entry.get("md5") or entry.get("fileMd5") or entry.get("lastOpTime") or ""),
                 )
                 result.append(sf)
                 added += 1

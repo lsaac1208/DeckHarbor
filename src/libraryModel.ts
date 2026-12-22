@@ -26,3 +26,22 @@ export function formatPlaytime(seconds: number): string {
   if (minutes < 60) return t("playtime.minutes", { count: minutes });
   return t("playtime.hours", { hours: Math.floor(minutes / 60), minutes: minutes % 60 });
 }
+
+export function hasActiveLibraryFilters(query: string, filter: LibraryFilter, platform: string, sort: string): boolean {
+  return Boolean(query.trim()) || filter !== "all" || platform !== "all" || sort !== "recent";
+}
+
+export type LibraryPrimaryAction = "running" | "launch" | "relocate" | "link" | "offline";
+
+export function resolveLibraryPrimaryAction(game: LibraryGame): LibraryPrimaryAction {
+  if (game.running) return "running";
+  if (game.available === false) {
+    if (game.availability_status === "offline") return "offline";
+    if (game.can_relocate) return "relocate";
+    return "offline";
+  }
+  if (!game.steam_appid && (game.shortcut_candidates?.length || 0) > 0 && !game.shortcut_link_skipped) {
+    return "link";
+  }
+  return "launch";
+}

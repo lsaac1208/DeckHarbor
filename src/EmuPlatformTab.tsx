@@ -8,7 +8,8 @@ import { SteamSpinner, Focusable } from "@decky/ui";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { getPlatformGames } from "./api";
 import { GameCard, getLibraryFocusClassName } from "./library/GameCard";
-import { focusNavigableElementWithRetry } from "./library/focus";
+import { DIR_UP, focusNavigableElementWithRetry, resolveGridNavigation } from "./library/focus";
+import { computeCardWindow, computeLoadMoreFocusIndex, deriveCatalogViewPhase, getLibraryTabState, patchLibraryTabState, resolveFocusedCardIndex } from "./libraryState";
 import type { CatalogItem } from "./api";
 
 const GRID_CARD_W = 133;
@@ -45,13 +46,23 @@ export function EmuPlatformGrid({ platform, onOpen }: {
   const busyRef = useRef(false);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(false);
+  const tabKey = `emu:${platform}`;
+  const [anchorIndex, setAnchorIndex] = useState(() => getLibraryTabState(tabKey).anchorIndex);
+  const lastFocusedColRef = useRef(0);
   const cardRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const platformCacheRef = useRef<Map<string, { games: CatalogItem[]; total: number; page: number; hasMore: boolean }>>(new Map());
   const pendingRestoreIndexRef = useRef<number | null>(null);
 
   const gameCount = games.length;
   const loadMoreActive = hasMore && !loadingMore;
-  const total = gameCount + (loadMoreActive ? 1 : 0);
+  const cardWindow = useMemo(
+    () => computeCardWindow(gameCount, anchorIndex, GRID_COLS),
+    [gameCount, anchorIndex, GRID_COLS],
+  );
+  const visibleGames = useMemo(
+    () => games.slice(cardWindow.start, cardWindow.end),
+    [games, cardWindow.start, cardWindow.end],
+  );
 
   useEffect(() => {
     platformCacheRef.current.clear();
@@ -60,6 +71,7 @@ export function EmuPlatformGrid({ platform, onOpen }: {
 
   // 聚焦辅助
   const focusEl = useCallback((idx: number) => {
+    setAnchorIndex(idx);
     return focusNavigableElementWithRetry(() => {
       const wrapper = cardRefs.current.get(idx);
       return wrapper?.querySelector(".freedeck-library-grid-card-button") as HTMLElement | null;
@@ -75,9 +87,14 @@ export function EmuPlatformGrid({ platform, onOpen }: {
   useEffect(() => {
     const token = ++generation.current;
     busyRef.current = false; setLoadingMore(false); setError("");
+    const saved = getLibraryTabState(tabKey);
     const cached = platformCacheRef.current.get(platform);
     if (cached) {
       setGames(cached.games); setHasMore(cached.hasMore); setPage(cached.page); setLoading(false);
+      if (saved.focusedGameId || saved.anchorIndex > 0) {
+        const idx = resolveFocusedCardIndex(cached.games, saved.focusedGameId, saved.anchorIndex);
+        if (idx >= 0) setTimeout(() => focusEl(idx), 40);
+      }
       return () => { ++generation.current; };
     }
     setPage(1); setHasMore(false); setLoading(true);
@@ -87,10 +104,14 @@ export function EmuPlatformGrid({ platform, onOpen }: {
       const data = r.data;
       platformCacheRef.current.set(platform, { games: data.games, total: data.total, page: 1, hasMore: data.has_more });
       setGames(data.games); setHasMore(data.has_more);
+      if (saved.focusedGameId || saved.anchorIndex > 0) {
+        const idx = resolveFocusedCardIndex(data.games, saved.focusedGameId, saved.anchorIndex);
+        if (idx >= 0) setTimeout(() => focusEl(idx), 40);
+      }
     }).catch(e => { if (token === generation.current) setError(e?.message || "加载失败"); })
       .finally(() => { if (token === generation.current) setLoading(false); });
     return () => { ++generation.current; };
-  }, [platform, revision]);
+  }, [platform, revision, tabKey, focusEl]);
 
   const loadMore = useCallback(async () => {
     if (busyRef.current || !hasMore) return;
@@ -102,14 +123,18 @@ export function EmuPlatformGrid({ platform, onOpen }: {
       if (token !== generation.current) return;
       if (r.status !== "success" || !r.data) throw new Error(r.message || "加载更多失败");
       const merged = [...games, ...r.data.games];
-      if (r.data.games.length) pendingRestoreIndexRef.current = games.length;
+      if (r.data.games.length) {
+        pendingRestoreIndexRef.current = computeLoadMoreFocusIndex(
+          games.length, r.data.games.length, lastFocusedColRef.current, GRID_COLS,
+        );
+      }
       platformCacheRef.current.set(platform, { games: merged, total: r.data.total, page: next, hasMore: r.data.has_more });
       setGames(merged); setPage(next); setHasMore(r.data.has_more);
     } catch (e: any) { if (token === generation.current) setError(e?.message || "加载更多失败"); }
     finally { if (token === generation.current) { busyRef.current = false; setLoadingMore(false); } }
-  }, [page, hasMore, platform, games]);
+  }, [page, hasMore, platform, games, GRID_COLS]);
 
-  // 加载完成后恢复焦点到第一张新卡片
+  // 加载完成后恢复焦点到匹配列的新卡片 (U08)
   useEffect(() => {
     if (loadingMore) return;
     if (pendingRestoreIndexRef.current == null) return;
@@ -118,44 +143,24 @@ export function EmuPlatformGrid({ platform, onOpen }: {
     restoreFocusedCard(restoreIndex);
   }, [games.length, loadingMore, restoreFocusedCard]);
 
+  const handleCardFocus = useCallback((idx: number) => {
+    lastFocusedColRef.current = idx % Math.max(1, GRID_COLS);
+    setAnchorIndex(idx);
+    const g = games[idx];
+    patchLibraryTabState(tabKey, { anchorIndex: idx, focusedGameId: g?.game_id || "" });
+  }, [GRID_COLS, games, tabKey]);
+
   const onNavigate = useCallback((idx: number, btn: number) => {
-    // ── 当前焦点在「加载更多」按钮上 ──
-    if (idx === LOAD_MORE_IDX) {
-      if (btn === 9) { // UP → 跳回最后一行最后一个卡片
-        const lastCard = gameCount - 1;
-        if (lastCard >= 0) { focusEl(lastCard); return true; }
-        return false;
-      }
-      return false; // LEFT/RIGHT/DOWN: 焦点停留
-    }
-
-    // ── 当前焦点在游戏卡片上 ──
-    const count = gameCount;
-    if (count === 0) return false;
-    const row = Math.floor(idx / GRID_COLS);
-    const col = idx % GRID_COLS;
-    let next = -1;
-
-    if (btn === 11) { // LEFT
-      if (col > 0) next = idx - 1;
-    } else if (btn === 12) { // RIGHT
-      if (col < GRID_COLS - 1 && idx + 1 < count) next = idx + 1;
-    } else if (btn === 9) { // UP
-      if (row > 0) next = idx - GRID_COLS;
-    } else if (btn === 10) { // DOWN
-      const below = idx + GRID_COLS;
-      if (below < count) {
-        next = below;
-      } else if (loadMoreActive) {
-        focusEl(LOAD_MORE_IDX);
-        return true;
-      }
-    }
-
-    if (next >= 0 && next < count) {
-      focusEl(next);
-      return true;
-    }
+    const nav = resolveGridNavigation({
+      index: idx,
+      count: gameCount,
+      columns: GRID_COLS,
+      button: btn,
+      loadMoreIndex: LOAD_MORE_IDX,
+      hasLoadMore: loadMoreActive,
+    });
+    if (nav.type === "card") return focusEl(nav.index);
+    if (nav.type === "load_more") return focusEl(LOAD_MORE_IDX);
     return false;
   }, [gameCount, GRID_COLS, loadMoreActive, focusEl]);
 
@@ -164,9 +169,9 @@ export function EmuPlatformGrid({ platform, onOpen }: {
       if (el && games[idx]?.game_id === item.game_id) { onOpen(item, el); return; }
   }, [games, onOpen]);
 
+  const phase = deriveCatalogViewPhase({ loading, error, count: gameCount });
 
-
-  if (loading && !games.length) return (
+  if (phase === "loading") return (
     <div className="freedeck-emu-platform-grid">
       {platform === "switch" && <p className="nfd-muted">含 Switch 自制游戏；获取方式与兼容性请查看游戏详情。</p>}
       <div style={{ display:"flex",justifyContent:"center",padding:60 }}>
@@ -175,11 +180,11 @@ export function EmuPlatformGrid({ platform, onOpen }: {
     </div>
   );
 
-  if (error && games.length === 0) return <div role="alert" style={{ padding: 40 }}>{error}
+  if (phase === "error") return <div role="alert" style={{ padding: 40 }}>{error}
     <ButtonItem onClick={() => { platformCacheRef.current.delete(platform); setRevision(v => v + 1); }}>重试</ButtonItem>
   </div>;
 
-  if (total === 0) return (
+  if (phase === "empty") return (
     <div className="freedeck-emu-platform-grid">
       {platform === "switch" && <p className="nfd-muted">含 Switch 自制游戏；获取方式与兼容性请查看游戏详情。</p>}
       <div style={{ display:"flex",justifyContent:"center",padding:60,color:"#8b929a",fontSize:13 }}>暂无游戏</div>
@@ -193,17 +198,22 @@ export function EmuPlatformGrid({ platform, onOpen }: {
       {platform === "switch" && <p className="nfd-muted">含 Switch 自制游戏；获取方式与兼容性请查看游戏详情。</p>}
       {error && <div role="alert">{error}<ButtonItem onClick={loadMore}>重试加载更多</ButtonItem></div>}
       <div className="freedeck-emu-platform-grid-stage">
+        {cardWindow.topSpacerPx > 0 && <div style={{ height: cardWindow.topSpacerPx }} aria-hidden="true" />}
         <div ref={gridRef} style={{
           display: "grid",
           gridTemplateColumns: `repeat(${GRID_COLS}, ${GRID_CARD_W}px)`,
           columnGap: GRID_GAP, rowGap: 37, justifyContent: "center",
           padding: "20px 0 40px",
         }}>
-          {games.map((item, i) => (
-            <GameCard key={item.game_id || i} item={item} gridIndex={i}
-              columns={GRID_COLS} priority={i < 20}
-              onNavigate={onNavigate} onOpen={onCardOpen} cardRefs={cardRefs} />
-          ))}
+          {visibleGames.map((item, localIdx) => {
+            const globalIdx = cardWindow.start + localIdx;
+            return (
+              <GameCard key={item.game_id || globalIdx} item={item} gridIndex={globalIdx}
+                columns={GRID_COLS} priority={globalIdx < 20}
+                onNavigate={onNavigate} onOpen={onCardOpen} cardRefs={cardRefs}
+                onFocusIndex={handleCardFocus} />
+            );
+          })}
           {hasMore && (
             <div
               ref={(el) => { if (el) cardRefs.current.set(LOAD_MORE_IDX, el); }}
@@ -218,8 +228,10 @@ export function EmuPlatformGrid({ platform, onOpen }: {
                 onOKActionDescription={loadingMore ? undefined : "加载更多"}
                 onGamepadDirection={(e: CustomEvent) => {
                   const btn = Number(e?.detail?.button ?? -1);
-                  if (btn === 9) {
-                    const last = gameCount - 1;
+                  if (btn === DIR_UP) {
+                    const end = gameCount - 1;
+                    const width = Math.max(1, GRID_COLS);
+                    const last = end - (end % width - lastFocusedColRef.current + width) % width;
                     if (last >= 0) {
                       focusEl(last);
                       e.preventDefault?.();
@@ -249,6 +261,7 @@ export function EmuPlatformGrid({ platform, onOpen }: {
             </div>
           )}
         </div>
+        {cardWindow.bottomSpacerPx > 0 && <div style={{ height: cardWindow.bottomSpacerPx }} aria-hidden="true" />}
       </div>
     </div>
   );

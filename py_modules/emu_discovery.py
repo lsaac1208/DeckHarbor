@@ -99,14 +99,35 @@ def discover(manager, home, *, flatpak_system=Path("/var/lib/flatpak/app")):
         else:
             args = build_rom_launch_args(platform, "{rom}")
         key = (platform, executable)
+        configured = (
+            entry.get("discovered_executable", entry.get("executable")) == executable
+            and Path(entry["executable"]).is_file()
+        )
+        ver_map = manager._load_verifications() if hasattr(manager, "_load_verifications") else {}
+        ver = ver_map.get(platform, {})
+        launch_verified = bool(
+            configured and ver and str(ver.get("executable") or "") == str(Path(entry.get("executable") or "").resolve(strict=False))
+        )
+        if not (configured or bundled):
+            readiness_stage = "program_found"
+            readiness_label = "已找到程序"
+        elif launch_verified:
+            readiness_stage = "verified_launch"
+            readiness_label = "已验证启动"
+        else:
+            readiness_stage = "needs_config"
+            readiness_label = "待配置 / 待验证"
         row = rows.setdefault(key, {
             "platform": platform, "name": name, "source": source, "executable": executable,
             "launch_args": args, "rom_dirs": list(dict.fromkeys(dirs)),
-            "already_configured": (entry.get("discovered_executable", entry.get("executable")) == executable
-                                   and Path(entry["executable"]).is_file()),
+            "already_configured": configured,
+            "readiness_stage": readiness_stage,
+            "readiness_label": readiness_label,
         })
         if bundled and not entry:
             row["already_configured"] = True
+            row["readiness_stage"] = "needs_launch_verify" if not ver else "verified_launch"
+            row["readiness_label"] = "已验证启动" if ver else "待验证"
 
     for image in sorted((home / "Applications").glob("*")):
         if not image.is_file() or image.suffix.lower() != ".appimage":

@@ -11,11 +11,13 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 from threading import Lock
 from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 from zipfile import ZipFile
 
+from build_info import backup_runtime_state, inspect_archive_consistency
 from cloud._utils import steamos_ssl_context
 
 
@@ -205,7 +207,7 @@ def _exchange_directories(live, staged):
         raise OSError(error, os.strerror(error))
 
 
-def apply_update(plugin_dir, payload):
+def apply_update(plugin_dir, payload, *, state_dir=None):
     version = payload.get("expected_version")
     if not isinstance(version, str):
         raise ValueError("expected_version must be a release version")
@@ -224,6 +226,7 @@ def apply_update(plugin_dir, payload):
 
         backup_dir = Path(tempfile.mkdtemp(prefix=".DeckHarbor-backup-", dir=plugin_dir.parent))
         staged = backup_dir / "DeckHarbor"
+        state_backup_path = ""
         try:
             staged.mkdir(mode=stat.S_IMODE(plugin_dir.stat().st_mode))
             download = backup_dir / filename
@@ -234,9 +237,72 @@ def apply_update(plugin_dir, payload):
                     or any(not (staged / path).is_file() for path in ("main.py", "plugin.json", "dist/index.js"))
                     or json.loads((staged / "plugin.json").read_text(encoding="utf-8")).get("name") != "DeckHarbor"):
                 raise ValueError("Archive is not the expected DeckHarbor release")
+            build_check = inspect_archive_consistency(staged)
+            if build_check.get("mixed_build"):
+                raise ValueError("Release archive failed build consistency check: " + "; ".join(build_check.get("mismatch_reasons", [])))
             _preserve_runtime(plugin_dir, staged)
+            if state_dir:
+                state_backup_dir = backup_dir / "state_backup"
+                backup_runtime_state(state_dir, state_backup_dir)
+                state_backup_path = str(state_backup_dir)
             _exchange_directories(plugin_dir, staged)
         except Exception:
             shutil.rmtree(backup_dir)
             raise
-    return {"updated": True, "version": version, "backup_path": str(staged), "needs_reload": True}
+    return {
+        "updated": True,
+        "version": version,
+        "backup_path": str(staged),
+        "state_backup_path": state_backup_path,
+        "needs_reload": True,
+    }
+
+
+def list_update_backups(plugin_dir):
+    """列出升级插件时留存的 .DeckHarbor-backup-* 回退目录（路径、大小与保留策略 E2/T12）。"""
+    pdir = Path(plugin_dir).resolve(strict=False)
+    parent = pdir.parent
+    if not parent.is_dir():
+        return []
+    out = []
+    for entry in sorted(parent.iterdir(), reverse=True):
+        if not entry.name.startswith(".DeckHarbor-backup-") or not entry.is_dir() or entry.is_symlink():
+            continue
+        total = 0
+        for r, _, files in os.walk(entry):
+            for fn in files:
+                fp = Path(r) / fn
+                try:
+                    if not fp.is_symlink() and fp.is_file():
+                        total += fp.stat().st_size
+                except OSError:
+                    pass
+        out.append({
+            "backup_id": entry.name,
+            "kind": "plugin_update",
+            "platform": "",
+            "path": str(entry),
+            "size_bytes": total,
+            "created_at": time.strftime("%Y-%m-%d %H:%M", time.localtime(entry.stat().st_mtime)),
+            "retention_policy": "升级前旧版本与运行态快照备份，重启确认稳定后可安全清理",
+            "restorable": False,
+        })
+    return out
+
+
+def delete_update_backup(plugin_dir, backup_id: str):
+    if not backup_id or not backup_id.startswith(".DeckHarbor-backup-") or Path(backup_id).name != backup_id:
+        raise ValueError("无效的更新备份编号")
+    parent = Path(plugin_dir).resolve(strict=False).parent.resolve(strict=False)
+    target = (parent / backup_id).resolve(strict=False)
+    if not target.is_relative_to(parent) or target == parent or target.is_symlink() or not target.is_dir():
+        raise ValueError("更新备份目录不存在")
+    freed = 0
+    for r, _, files in os.walk(target):
+        for fn in files:
+            try:
+                freed += (Path(r) / fn).stat().st_size
+            except OSError:
+                pass
+    shutil.rmtree(target)
+    return {"deleted": True, "freed_bytes": freed}

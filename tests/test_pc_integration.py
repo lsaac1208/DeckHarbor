@@ -111,17 +111,17 @@ class TestPcPluginIntegration(unittest.TestCase):
                 "platform": "pc",
                 "openpath": "CotW v1.7.1/FATAL FURY.exe",
                 "file_name": "",
-                "down_url": "https://cloud.189.cn/t/VZ3a6jZBVjim?pwd=uv8y",
-                "pwd": "uv8y",
+                "down_url": "https://cloud.189.cn/t/fixtureParts?pwd=test",
+                "pwd": "test",
             }]
             link_calls = []
             tianyi = types.SimpleNamespace(
                 provider_id=CloudProviderId.TIANYI,
                 resolve_share=AsyncMock(return_value=ShareInfo(
                     provider=CloudProviderId.TIANYI,
-                    share_code="VZ3a6jZBVjim",
+                    share_code="fixtureParts",
                     share_id="sid_pc",
-                    access_code="uv8y",
+                    access_code="test",
                     title="CotW",
                     files=[
                         ShareFile("f_doc", "说明.txt", 100, False),
@@ -146,7 +146,7 @@ class TestPcPluginIntegration(unittest.TestCase):
                 "game_title": "饿狼传说",
                 "openpath": catalog[0]["openpath"],
                 "platform": "pc",
-                "access_code": "uv8y",
+                "access_code": "test",
             }))
             self.assertEqual(res["status"], "success", res)
             task = res["data"]
@@ -231,10 +231,11 @@ class TestPcPluginIntegration(unittest.TestCase):
             self.assertEqual(res["status"], "success", res)
             task = p._downloads[res["data"]["task_id"]]
             self.assertTrue(task["download_dir"].startswith(p._inst_dir))
-            # Both files placed on disk at rel_dir paths
+            # Both files placed on disk at rel_dir paths matching ShareFile expected sizes (D08)
+            size_by_name = {"Game.exe": 200, "说明.docx": 50}
             for added in p._engine.rpc.added:
                 os.makedirs(added["dir"], exist_ok=True)
-                Path(added["dir"], added["out"]).write_bytes(b"data")
+                Path(added["dir"], added["out"]).write_bytes(b"d" * size_by_name.get(os.path.basename(added["out"]), 4))
 
             asyncio.run(p._auto_extract_impl(task["task_id"], task))
             self.assertEqual(task["extract_status"], "complete")
@@ -267,19 +268,19 @@ class TestPcPluginIntegration(unittest.TestCase):
                 "title": "牧场物语",
                 "platform": "pool",
                 "file_name": "HarvestMoon.zip",
-                "down_url": "https://pan.baidu.com/s/1UEgBWayzfplrOqQaFdWlEg",
+                "down_url": "https://pan.baidu.com/s/1FixtureBaiduShareCode1",
             }]
             baidu = BaiduOpenApiProvider()
             web_resolved = (
                 ShareInfo(
                     provider=CloudProviderId.BAIDU,
-                    share_code="UEgBWayzfplrOqQaFdWlEg",
+                    share_code="FixtureBaiduShareCode1",
                     share_id="987654",
                     access_code="abcd",
                     title="牧场",
                     files=[ShareFile("112233", "HarvestMoon.zip", 512, False, "/HarvestMoon.zip")],
                 ),
-                {"share_id": "987654", "uk": "555", "surl": "UEgBWayzfplrOqQaFdWlEg", "pwd": "abcd"},
+                {"share_id": "987654", "uk": "555", "surl": "FixtureBaiduShareCode1", "pwd": "abcd"},
             )
             p = self._make_plugin(tmp, catalog, baidu=baidu)
             p._download_store = DownloadTaskStore(store_path)
@@ -480,9 +481,10 @@ class TestPcPluginIntegration(unittest.TestCase):
             ok_res = asyncio.run(p2.download_start({"share_url": "https://cloud.189.cn/t/up1", "file_name": "Unpacked", "game_id": "pc_up", "game_title": "Unpacked", "platform": "pc"}))
             self.assertEqual(ok_res["status"], "success")
             task = p2._downloads[ok_res["data"]["task_id"]]
+            size_by_name2 = {"Game.exe": 500, "data.zip": 300}
             for added in p2._engine.rpc.added:
                 os.makedirs(added["dir"], exist_ok=True)
-                Path(added["dir"], added["out"]).write_bytes(b"ok")
+                Path(added["dir"], added["out"]).write_bytes(b"x" * size_by_name2.get(os.path.basename(added["out"]), 2))
             started_bg = []
             p2._start_background = lambda coro: (coro.close(), started_bg.append(True))
             asyncio.run(p2._auto_extract_impl(task["task_id"], task))
@@ -854,8 +856,8 @@ class TestPcPluginIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             catalog = [{
                 "game_id": "res_778", "title": "过山车之星", "title_en": "Planet Coaster",
-                "platform": "pool", "down_url": "https://cloud.189.cn/t/fmEN322maMjq",
-                "pwd": "z7qx", "notes": "压缩包密码：123",
+                "platform": "pool", "down_url": "https://cloud.189.cn/t/fixtureCoaster",
+                "pwd": "demo", "notes": "压缩包密码：123",
             }]
             p = self._make_plugin(tmp, catalog)
             task = {
@@ -867,7 +869,7 @@ class TestPcPluginIntegration(unittest.TestCase):
                 "status": "complete",
                 "extract_status": "failed",
                 "extract_error": "7zz exit code 2",
-                "archive_password": "z7qx",
+                "archive_password": "demo",
                 "archive_passwords": ["123"],
                 "file_names": ["PC.zip"],
                 "download_dir": p._dl_dir,
@@ -889,6 +891,298 @@ class TestPcPluginIntegration(unittest.TestCase):
             self.assertEqual(task["extract_status"], "queued")
             self.assertEqual(task["extract_error"], "")
             self.assertEqual(len(started_extracts), 1)
+
+
+class Phase1060IntegrationAndCoasterTests(unittest.TestCase):
+    def _make_plugin(self, tmpdir, catalog_items, *, tianyi=None, baidu=None):
+        return TestPcPluginIntegration()._make_plugin(tmpdir, catalog_items, tianyi=tianyi, baidu=baidu)
+
+    def test_b1_d12_engine_transport_outage_degrades_health_without_failing_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._make_plugin(tmp, [])
+            p._ensure_task_runtime()
+            p._engine.rpc.tell_status = AsyncMock(side_effect=ConnectionError("aria2 socket reset"))
+            task = {
+                "task_id": "t_eng",
+                "gid": "gid-1",
+                "status": "downloading",
+                "progress": 42.0,
+                "completed": 420,
+                "total": 1000,
+            }
+            p._downloads["t_eng"] = task
+
+            poll1 = asyncio.run(p.download_poll({"task_id": "t_eng"}))
+            self.assertEqual(poll1["status"], "success")
+            self.assertEqual(poll1["data"]["status"], "downloading")  # Never falsely marked failed on RPC hiccup
+            self.assertEqual(poll1["data"]["engine_health"]["status"], "degraded")
+
+            for _ in range(2):
+                asyncio.run(p.download_poll({"task_id": "t_eng"}))
+            poll3 = asyncio.run(p.download_poll({"task_id": "t_eng"}))
+            self.assertEqual(poll3["data"]["engine_health"]["status"], "disconnected")
+            self.assertEqual(p._downloads["t_eng"]["status"], "downloading")
+
+            p._engine.rpc.tell_status = AsyncMock(return_value={"status": "active", "totalLength": "1000", "completedLength": "700", "downloadSpeed": "500"})
+            poll_ok = asyncio.run(p.download_poll({"task_id": "t_eng"}))
+            self.assertEqual(poll_ok["data"]["engine_health"]["status"], "healthy")
+            self.assertEqual(poll_ok["data"]["progress"], 70.0)
+
+    def test_b2_d09_t04_download_preflight_unknown_install_and_no_removable_card(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_dir = os.path.join(tmp, "dl")
+            inst_dir = os.path.join(tmp, "inst")
+            os.makedirs(dl_dir, exist_ok=True)
+            os.makedirs(inst_dir, exist_ok=True)
+            catalog = [{
+                "game_id": "g_unknown_inst",
+                "title": "UnknownInstall",
+                "platform": "pc",
+                "size_bytes": 512 * 1024,
+                "file_name": "Game.zip",
+            }]
+            p = self._make_plugin(tmp, catalog)
+            p._get_dl_dir = lambda: dl_dir
+            p._install_base = lambda: inst_dir
+            p.list_media_mounts = AsyncMock(return_value={"status": "success", "data": {"mounts": [{"path": inst_dir, "label": "内置", "is_removable": False, "mounted": True}]}})
+
+            pre = asyncio.run(p.download_preflight({"game_id": "g_unknown_inst"}))
+            self.assertEqual(pre["status"], "success")
+            d = pre["data"]
+            self.assertTrue(d["download_known"])
+            self.assertEqual(d["download_bytes"], 512 * 1024)
+            self.assertFalse(d["install_known"])
+            self.assertIsNone(d["install_bytes"])  # Never fakes install size from download size
+            self.assertEqual(d["removable_mounts"], [])
+            self.assertIn("install_size_unknown", d["warnings"])
+
+    def test_b3_d10_d13_request_dedup_late_cancel_and_source_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog = [{
+                "game_id": "pc_req",
+                "title": "ReqGame",
+                "platform": "pc",
+                "down_url": "https://cloud.189.cn/t/req1",
+                "file_name": "ReqGame.zip",
+                "size_bytes": 2000,
+            }]
+            started_future = asyncio.Event()
+
+            async def slow_resolve(*_a, **_kw):
+                started_future.set()
+                await asyncio.sleep(0.05)
+                return ShareInfo(CloudProviderId.TIANYI, "req1", "sh_req", "", "ReqGame", [ShareFile("f1", "ReqGame.zip", 2000, False)])
+
+            tianyi = types.SimpleNamespace(
+                provider_id=CloudProviderId.TIANYI,
+                resolve_share=slow_resolve,
+                list_share_files=AsyncMock(),
+                fetch_direct_link=AsyncMock(return_value="https://cdn.example/ReqGame.zip"),
+            )
+            p = self._make_plugin(tmp, catalog, tianyi=tianyi)
+
+            # 1. Duplicate request_id returns existing task without adding a second aria2 URI
+            r1 = asyncio.run(p.download_start({"share_url": "https://cloud.189.cn/t/req1", "game_id": "pc_req", "file_name": "ReqGame.zip", "request_id": "rid-1"}))
+            r2 = asyncio.run(p.download_start({"share_url": "https://cloud.189.cn/t/req1", "game_id": "pc_req", "file_name": "ReqGame.zip", "request_id": "rid-1"}))
+            self.assertEqual(r1["status"], "success")
+            self.assertEqual(r2["status"], "success")
+            self.assertEqual(r1["data"]["task_id"], r2["data"]["task_id"])
+            self.assertEqual(len(p._engine.rpc.added), 1)
+
+            # 2. Cancelling by request_id while start is in-flight prevents orphan task creation (D10)
+            async def _race_cancel():
+                start_coro = asyncio.create_task(p.download_start({
+                    "share_url": "https://cloud.189.cn/t/req1",
+                    "game_id": "pc_req",
+                    "file_name": "ReqGame.zip",
+                    "request_id": "rid-cancel",
+                }))
+                await started_future.wait()
+                c_res = await p.download_cancel({"task_id": "", "request_id": "rid-cancel"})
+                self.assertEqual(c_res["status"], "success")
+                s_res = await start_coro
+                self.assertEqual(s_res["status"], "error")
+                self.assertEqual(len(p._downloads), 1)  # Only original task remains, zero orphans
+
+            asyncio.run(_race_cancel())
+
+            # 3. download_switch_source resets share URL & updates task cleanly (D13)
+            tid = r1["data"]["task_id"]
+            p._downloads[tid]["status"] = "failed"
+            sw_res = asyncio.run(p.download_switch_source({"task_id": tid, "share_url": "https://cloud.189.cn/t/req1?mirror=2"}))
+            self.assertEqual(sw_res["status"], "success", sw_res)
+            self.assertIn("mirror=2", p._downloads[tid]["share_url"])
+            self.assertEqual(p._downloads[tid]["status"], "downloading")
+
+    def test_b6_b7_b8_r02_coaster_end_to_end_transaction_and_reload(self):
+        import installed_games
+        from vdf import binary_dump, binary_load
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = os.path.join(tmp, "state")
+            steam_root = os.path.join(tmp, "steam")
+            userdata_dir = os.path.join(steam_root, "userdata", "10001")
+            cfg_dir = os.path.join(userdata_dir, "config")
+            steam_cfg_dir = os.path.join(steam_root, "config")
+            os.makedirs(cfg_dir, exist_ok=True)
+            os.makedirs(steam_cfg_dir, exist_ok=True)
+            shortcuts_path = os.path.join(cfg_dir, "shortcuts.vdf")
+            with open(shortcuts_path, "wb") as f:
+                binary_dump({"shortcuts": {}}, f)
+            with open(os.path.join(steam_cfg_dir, "config.vdf"), "w", encoding="utf-8") as f:
+                f.write('"InstallConfigStore"\n{\n  "Software"\n  {\n    "Valve"\n    {\n      "Steam"\n      {\n        "CompatToolMapping"\n        {\n        }\n      }\n    }\n  }\n}\n')
+
+            # L08 helper sanity: off preserves params, on wraps single %command%
+            self.assertEqual(installed_games.normalize_lsfg_launch_options("--dx11 %command%", lsfg_enabled=False, has_lsfg=True), "--dx11 %command%")
+            self.assertEqual(installed_games.normalize_lsfg_launch_options("", lsfg_enabled=True, has_lsfg=True), "~/lsfg %command%")
+            self.assertEqual(installed_games.normalize_lsfg_launch_options("~/lsfg --foo %command%", lsfg_enabled=True, has_lsfg=True), "~/lsfg --foo %command%")
+
+            catalog = [{
+                "game_id": "res_778",
+                "title": "过山车之星",
+                "title_zh": "过山车之星",
+                "title_en": "Planet Coaster",
+                "platform": "pc",
+                "down_url": "https://cloud.189.cn/t/fixtureCoaster?pwd=demo",
+                "pwd": "demo",
+                "file_name": "PlanetCoaster.zip",
+                "size_bytes": 4096,
+                "install_size_bytes": 8192,
+                "openpath": "PlanetCoaster/Bin/PlanetCoaster.exe",
+            }]
+            tianyi = types.SimpleNamespace(
+                provider_id=CloudProviderId.TIANYI,
+                resolve_share=AsyncMock(return_value=ShareInfo(
+                    CloudProviderId.TIANYI, "fixtureCoaster", "sh_coaster", "demo", "过山车之星",
+                    [ShareFile("f_pc", "PlanetCoaster.zip", 4096, False)],
+                )),
+                list_share_files=AsyncMock(),
+                fetch_direct_link=AsyncMock(return_value="https://cdn.example/PlanetCoaster.zip"),
+            )
+            p = self._make_plugin(tmp, catalog, tianyi=tianyi)
+
+            with patch.dict(os.environ, {"DECKY_USER_HOME": tmp, "HOME": tmp}), \
+                 patch.object(main_mod, "_state_dir", return_value=state_dir), \
+                 patch.object(main_mod, "_resolve_steam_userdata_for_write", return_value=(userdata_dir, "")), \
+                 patch.object(main_mod, "_find_steam_userdata_dir", return_value=userdata_dir):
+                # 1. Preflight space check
+                pre = asyncio.run(p.download_preflight({"game_id": "res_778"}))
+                self.assertEqual(pre["status"], "success")
+                self.assertTrue(pre["data"]["sufficient"])
+                self.assertEqual(pre["data"]["same_volume_peak_bytes"], 4096 + 8192)
+
+                # 2. Start Coaster download with request_id
+                start_res = asyncio.run(p.download_start({
+                    "share_url": catalog[0]["down_url"],
+                    "game_id": "res_778",
+                    "game_title": "过山车之星",
+                    "file_name": "PlanetCoaster.zip",
+                    "file_size": 4096,
+                    "access_code": "demo",
+                    "platform": "pc",
+                    "request_id": "coaster-req-1",
+                }))
+                self.assertEqual(start_res["status"], "success", start_res)
+                tid = start_res["data"]["task_id"]
+                task = p._downloads[tid]
+
+                # 3. Simulate completed zip of exact 4096 bytes + extract into staging -> final install dir
+                added = p._engine.rpc.added[0]
+                os.makedirs(added["dir"], exist_ok=True)
+                zip_path = Path(added["dir"], added["out"])
+                zip_path.write_bytes(b"Z" * 4096)
+
+                seven_zip = Path(tmp) / "defaults/bin/7zz"
+                seven_zip.parent.mkdir(parents=True, exist_ok=True)
+                seven_zip.write_bytes(b"stub")
+
+                async def _fake_coaster_extract(_bin, cmd_args, **_kw):
+                    out_arg = next((a[2:] for a in cmd_args if a.startswith("-o")), "")
+                    exe_out = Path(out_arg) / "PlanetCoaster" / "Bin" / "PlanetCoaster.exe"
+                    exe_out.parent.mkdir(parents=True, exist_ok=True)
+                    exe_out.write_bytes(b"MZ-COASTER")
+                    return {"ok": True, "returncode": 0, "output": "", "classification": None}
+
+                task["status"] = "complete"
+                with patch.object(main_mod, "__file__", os.path.join(tmp, "main.py")), \
+                     patch.object(p, "_run_7zz_command", side_effect=_fake_coaster_extract):
+                    asyncio.run(p._auto_extract_impl(tid, task))
+
+                self.assertEqual(task["extract_status"], "complete")
+                self.assertEqual(task["staging_bytes"], 0)
+                exe_disk = Path(task["extract_output"]) / "PlanetCoaster" / "Bin" / "PlanetCoaster.exe"
+                self.assertTrue(exe_disk.is_file())
+
+                # 4. Discover exe & persist import_intent before need_shortcut
+                payload_json = json.dumps({"found": True, "exe_path": str(exe_disk), "method": "openpath"}).encode()
+                fake_buf = ctypes.create_string_buffer(payload_json)
+                fake_core = types.SimpleNamespace(
+                    nfc_steam_discover_exe=lambda _d, _o: ctypes.addressof(fake_buf),
+                    nfc_free=lambda _ptr: None,
+                )
+                p._load_settings_dict = lambda: {"lsfg_enabled": True}
+                Path(tmp, "lsfg").write_bytes(b"#!/bin/sh\n")
+                with patch.object(main_mod, "_core", fake_core):
+                    asyncio.run(p._auto_import_after_extract(tid, task))
+
+                self.assertEqual(task["import_status"], "need_shortcut")
+                self.assertEqual(task["import_intent"]["assigned_appid"], 0)
+
+                # 5. Slow Steam appStore refresh -> steam_finish_import(..., steam_sync_pending=True)
+                coaster_appid = 2901234567
+                with open(shortcuts_path, "wb") as f:
+                    binary_dump({"shortcuts": {"0": {
+                        "appid": coaster_appid - (1 << 32),
+                        "AppName": "过山车之星",
+                        "Exe": f'"{exe_disk}"',
+                        "StartDir": f'"{exe_disk.parent}"',
+                        "LaunchOptions": "",
+                    }}}, f)
+
+                with patch.object(main_mod, "_set_shortcut_compat_tool", side_effect=lambda *_a: {"ok": False}):
+                    fin = asyncio.run(p.steam_finish_import({"task_id": tid, "appid": coaster_appid, "steam_sync_pending": True}))
+                self.assertEqual(fin["status"], "success", fin)
+                self.assertTrue(fin["data"]["awaiting_steam_sync"])
+                self.assertEqual(task["import_status"], "awaiting_steam_sync")
+
+                # 6. Check Proton config failure isolation (L07): compat_ok=False keeps config_failed + shortcut intact
+                cfg_fail = asyncio.run(p.import_applied({"task_id": tid, "compat_applied": False}))
+                self.assertEqual(cfg_fail["status"], "success")
+                self.assertTrue(cfg_fail["data"]["config_failed"])
+                self.assertEqual(task["import_status"], "config_failed")
+                self.assertTrue(task["steam_imported"])
+                self.assertFalse(task["verified_playable"])
+
+                # 7. Real reconcile writes CompatToolMapping into config.vdf & import_applied confirms verified_playable=True
+                rec = asyncio.run(p.download_reconcile_import({"task_id": tid}))
+                self.assertEqual(rec["status"], "success")
+                app_res = asyncio.run(p.import_applied({"task_id": tid, "compat_applied": True}))
+                self.assertEqual(app_res["status"], "success")
+                self.assertTrue(app_res["data"]["steam_imported"])
+                self.assertTrue(app_res["data"]["verified_playable"], task.get("verification_issues"))
+                self.assertEqual(task["import_status"], "complete")
+
+                # L02: Late error never downgrades completed import
+                late = asyncio.run(p.import_applied({"task_id": tid, "error": "late rpc timeout"}))
+                self.assertEqual(late["status"], "success")
+                self.assertEqual(task["import_status"], "complete")
+
+                # Verify single shortcut with single %command% + persisted installed_games.json across reload
+                with open(shortcuts_path, "rb") as f:
+                    vdf_after = binary_load(f, raise_on_remaining=True)
+                self.assertEqual(len(vdf_after["shortcuts"]), 1)
+                sc_entry = next(iter(vdf_after["shortcuts"].values()))
+                self.assertEqual(sc_entry["LaunchOptions"].count("%command%"), 1)
+                self.assertIn("~/lsfg", sc_entry["LaunchOptions"])
+
+                saved_games = installed_games.load_installed_games()
+                self.assertEqual(len(saved_games), 1)
+                self.assertEqual(saved_games[0]["game_id"], "res_778")
+                self.assertEqual(saved_games[0]["steam_appid"], coaster_appid)
+
+                reloaded_tasks = DownloadTaskStore(p._download_store.path).load()
+                self.assertEqual(reloaded_tasks[tid]["import_status"], "complete")
+                self.assertTrue(reloaded_tasks[tid]["verified_playable"])
 
 
 if __name__ == "__main__":

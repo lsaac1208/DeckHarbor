@@ -1,9 +1,90 @@
-import { libraryCommitImport, libraryLinkShortcut, libraryLaunchInfo, libraryPrepareRom } from "./api";
-import type { ApiResponse, LaunchInfo } from "./api";
+import { toaster } from "@decky/api";
+import {
+  cloudSaveSyncOnLaunch,
+  getSettings,
+  libraryCommitImport,
+  libraryLinkShortcut,
+  libraryLaunchInfo,
+  libraryPrepareRom,
+} from "./api";
+import type { ApiResponse, LaunchInfo, SyncLaunchResult } from "./api";
 
 export function requireData<T>(result: ApiResponse<T>): T {
   if (result?.status !== "success" || !result.data) throw new Error(result?.message || "操作失败，请重试");
   return result.data;
+}
+
+export type PrelaunchDecision =
+  | { action: "launch"; toastMessage?: string }
+  | { action: "cancel" }
+  | { action: "offline_prompt"; syncResult: SyncLaunchResult }
+  | { action: "conflict_prompt"; syncResult: SyncLaunchResult };
+
+export function evaluatePrelaunchSync(result?: ApiResponse<SyncLaunchResult> | null): PrelaunchDecision {
+  if (!result || result.status !== "success" || !result.data) {
+    return {
+      action: "offline_prompt",
+      syncResult: { status: "offline", message: result?.message || "云端检查失败" },
+    };
+  }
+  const data = result.data;
+  const st = data.status;
+  if (st === "offline" || st === "timeout" || st === "auth_error" || st === "error" || st === "corrupt_manifest") {
+    return { action: "offline_prompt", syncResult: data };
+  }
+  if (st === "need_confirm" || st === "conflict" || st === "cloud_newer") {
+    return { action: "conflict_prompt", syncResult: data };
+  }
+  if (st === "auto_downloaded") {
+    return { action: "launch", toastMessage: data.message || "已同步云端存档，正在启动游戏" };
+  }
+  return { action: "launch" };
+}
+
+export async function runPrelaunchSyncGate(
+  gameId: string,
+  opts?: {
+    timeoutMs?: number;
+    askOffline?: (res: SyncLaunchResult) => Promise<boolean>;
+    askConflict?: (gid: string, res: SyncLaunchResult) => Promise<boolean>;
+  },
+): Promise<boolean> {
+  const timeoutMs = opts?.timeoutMs ?? 8000;
+  try {
+    const cfg = await getSettings();
+    if (cfg?.status === "success" && cfg.data && cfg.data.cloud_save_sync_on_launch === false) {
+      return true;
+    }
+  } catch {
+    // if reading settings fails, proceed with default launch gate
+  }
+
+  let res: ApiResponse<SyncLaunchResult> | null = null;
+  try {
+    res = await Promise.race<ApiResponse<SyncLaunchResult>>([
+      cloudSaveSyncOnLaunch({ game_id: gameId, source: "plugin_prelaunch", allow_live_overwrite: true }),
+      new Promise<ApiResponse<SyncLaunchResult>>(resolve =>
+        setTimeout(() => resolve({ status: "success", data: { status: "timeout", message: "启动前云端检查超时" } }), timeoutMs),
+      ),
+    ]);
+  } catch (e: any) {
+    res = { status: "success", data: { status: "offline", message: e?.message || "网络不可达" } };
+  }
+
+  const decision = evaluatePrelaunchSync(res);
+  if (decision.action === "launch") {
+    if (decision.toastMessage) toaster.toast({ title: "DeckHarbor", body: decision.toastMessage });
+    return true;
+  }
+  if (decision.action === "offline_prompt") {
+    const ask = opts?.askOffline || (await import("./PrelaunchSyncModal")).askPrelaunchOfflineContinue;
+    return await ask(decision.syncResult);
+  }
+  if (decision.action === "conflict_prompt") {
+    const ask = opts?.askConflict || (await import("./PrelaunchSyncModal")).askPrelaunchConflictResolution;
+    return await ask(gameId, decision.syncResult);
+  }
+  return false;
 }
 
 export function announceLibraryChange() {
@@ -27,6 +108,9 @@ async function createOrReuse(info: LaunchInfo): Promise<number> {
   try {
     created = Number(await apps.AddShortcut(info.title, info.executable, info.start_dir, info.launch_options)) >>> 0;
     if (!created) throw new Error("Steam 未返回有效快捷方式编号");
+    if (info.title && typeof apps.SetShortcutName === "function") {
+      await apps.SetShortcutName(created, info.title);
+    }
     if (info.compat_tool && apps.SpecifyCompatTool) await apps.SpecifyCompatTool(created, info.compat_tool);
     if (info.token) requireData(await libraryCommitImport({ token: info.token, appid: created }));
     else requireData(await libraryLinkShortcut({ game_id: info.game_id, appid: created }));
@@ -67,5 +151,7 @@ export async function importRomToSteam(platform: string, romPath: string): Promi
 
 export async function launchLibraryGame(gameId: string): Promise<void> {
   const info = requireData(await libraryLaunchInfo({ game_id: gameId }));
+  const proceed = await runPrelaunchSyncGate(gameId);
+  if (!proceed) return;
   await runShortcut(await ensureShortcut(info));
 }

@@ -20,10 +20,16 @@ export const LIBRARY_CSS = `
 .freedeck-library-grid-card-focus-state .freedeck-library-grid-card-backdrop{display:none}
 
 
-.freedeck-library-grid-card-cover-wrap{position:relative;width:100%;height:200px;min-height:200px;max-height:200px;overflow:visible;background:rgba(255,255,255,0.04);display:flex;align-items:center;justify-content:center}
+.freedeck-library-grid-card-cover-wrap{position:relative;width:100%;height:200px;min-height:200px;max-height:200px;overflow:hidden;background:#162433;display:flex;align-items:center;justify-content:center}
+.freedeck-library-grid-card-cover-wrap.is-contain{background:radial-gradient(circle at center,rgba(103,193,245,0.12),#152231 76%);padding:6px;box-sizing:border-box}
 .freedeck-library-grid-card-focus-state .freedeck-library-grid-card-cover-wrap{}
 .freedeck-library-grid-card-cover-wrap::after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,rgba(255,255,255,.015),rgba(0,0,0,.08));opacity:.28;pointer-events:none;z-index:1}
 .freedeck-library-grid-card-cover{display:block;width:100%;height:100%;object-fit:cover}
+.freedeck-library-grid-card-cover.is-contain{object-fit:contain;border-radius:4px}
+.nfd-card-task-badge{position:absolute;top:6px;left:6px;z-index:3;padding:2px 7px;border-radius:4px;font-size:11px;font-weight:700;line-height:1.35;background:rgba(16,25,35,0.92);border:1px solid rgba(131,207,255,0.6);color:#d8efff;box-shadow:0 2px 6px rgba(0,0,0,0.5)}
+.nfd-card-task-badge.is-failed,.nfd-card-task-badge.is-needs_action{background:rgba(68,26,32,0.95);border-color:rgba(255,138,138,0.75);color:#ffd5d0}
+.nfd-card-task-badge.is-paused{background:rgba(58,42,20,0.95);border-color:rgba(245,166,35,0.75);color:#ffe0a3}
+.nfd-card-task-badge.is-installed{background:rgba(24,58,44,0.95);border-color:rgba(90,190,130,0.75);color:#c7f4d7}
 .freedeck-library-grid-card-sideinfo{position:absolute;top:50%;left:calc(100% + 6px);width:176px;display:grid;gap:6px;padding:10px 12px;opacity:0;pointer-events:none;transform:translate3d(-6px,-50%,0);transition:opacity 100ms ease,transform 120ms ease;z-index:2;box-sizing:border-box}
 .freedeck-library-grid-card-focus-state .freedeck-library-grid-card-sideinfo{opacity:1;transform:translate3d(0,-50%,0)}
 .freedeck-library-grid-card-sideinfo.is-sideinfo-left{left:auto;right:calc(100% + 6px);transform:translate3d(6px,-50%,0)}
@@ -40,7 +46,8 @@ export const LIBRARY_CSS = `
 .nfd-ui .freedeck-library-grid-card-sideinfo-subtitle{display:none}
 .nfd-ui .freedeck-library-grid-card-button{border-radius:6px!important}
 .nfd-ui .freedeck-library-grid-card-cover-wrap{border-radius:6px;background:#25394c}
-.freedeck-library-grid-card-fallback{width:100%;height:100%;display:flex;align-items:center;justify-content:center;border-radius:6px;color:#e7f2fa;font-size:44px;font-weight:700;line-height:1}
+.freedeck-library-grid-card-fallback{width:100%;height:100%;padding:12px 10px 44px;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;border-radius:6px;color:#e7f2fa;font-size:40px;font-weight:700;line-height:1;text-align:center}
+.freedeck-fallback-title{font-size:12px;font-weight:600;line-height:1.35;color:rgba(236,242,247,0.92);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .nfd-shelf-degraded{margin:8px 16px 4px;padding:8px 12px;border-radius:6px;background:rgba(255,196,120,.12);color:#e7d3b0;font-size:12px;line-height:1.5}
 .nfd-ui .freedeck-library-grid-card-focus-state{outline:2px solid #83cfff;outline-offset:3px}
 

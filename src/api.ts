@@ -67,6 +67,27 @@ export type StorageMount = {
   label: string;
   free_bytes?: number;
   total_bytes?: number;
+  is_removable?: boolean;
+  mounted?: boolean;
+  volume_id?: string;
+};
+
+export type BuildInfo = {
+  version: string;
+  package_version: string;
+  backend_version: string;
+  backend_build_id: string;
+  frontend_version: string;
+  frontend_build_id: string;
+  frontend_bundle_id?: string;
+  manifest_present: boolean;
+  manifest_version?: string;
+  git_commit?: string;
+  mixed_build: boolean;
+  adapter_mismatch?: boolean;
+  mismatched_files?: string[];
+  mismatch_reasons?: string[];
+  files_checked?: number;
 };
 
 export type SettingsData = {
@@ -82,6 +103,8 @@ export type SettingsData = {
   screen_off_auto_suspend: boolean;
   // 云存档
   cloud_save_auto_upload: boolean;
+  cloud_save_sync_on_launch?: boolean;
+  cloud_save_auto_restore_on_install?: boolean;
   cloud_save_provider: string;
   ui_language: "auto" | "zh-CN" | "en";
   library_tab_merge: boolean;
@@ -117,9 +140,17 @@ export type CloudSaveRecord = {
 };
 
 export type CloudSaveResult = {
-  uploaded?: { file_name: string; local_path: string; remote_file_id?: string; size: number }[];
-  downloaded?: { file_name: string; extracted_to: string; size: number }[];
+  uploaded?: { file_name?: string; name?: string; game_id?: string; local_path?: string; remote_file_id?: string; size?: number }[];
+  downloaded?: { file_name?: string; name?: string; game_id?: string; extracted_to?: string; size?: number }[];
   count: number;
+  uploaded_count?: number;
+  downloaded_count?: number;
+  skipped_count?: number;
+  conflict_count?: number;
+  failed_count?: number;
+  failed_files?: { name: string; error?: string }[];
+  backups?: { game_id: string; cloud_id: string; backup_path: string }[];
+  details?: any[];
   message?: string;
   history?: CloudSaveRecord[];
   remote_files?: { file_name: string; size: number }[];
@@ -190,7 +221,13 @@ export const setSettings = callable<[Partial<SettingsData>], ApiResponse<Setting
 export const listMediaMounts = callable<[], ApiResponse<{ mounts: StorageMount[] }>>("list_media_mounts");
 export const deleteArchive = callable<
   [{ file_path: string; task_id?: string }],
-  ApiResponse<{ deleted: string; deleted_paths?: string[]; skipped?: string }>
+  ApiResponse<{
+    deleted: string;
+    deleted_paths?: string[];
+    freed_bytes?: number;
+    skipped?: string;
+    skipped_details?: { path: string; reason: string }[];
+  }>
 >("delete_archive");
 export const getCatalogVersion = callable<[], ApiResponse<CatalogVersion>>("get_catalog_version");
 export const updateCatalog = callable<[payload?: { source?: string }], ApiResponse<{ total: number; queued: boolean }>>("update_catalog");
@@ -232,8 +269,8 @@ export const emulatorLaunchAppimage = callable<
 >("emulator_launch_appimage");
 
 export const steamFinishImport = callable<
-  [{ task_id: string; appid: number }],
-  ApiResponse<{ appid: number; task_id: string }>
+  [{ task_id: string; appid: number; steam_sync_pending?: boolean }],
+  ApiResponse<{ appid: number; task_id: string; awaiting_steam_sync?: boolean }>
 >("steam_finish_import");
 
 /* ── 模拟器管理中心 callable ──────────── */
@@ -258,29 +295,126 @@ export const startRuntimeRepair = callable<[], ApiResponse<{}>>("start_runtime_r
 /* ── 云存档 callable ─────────────── */
 
 export const cloudSaveUpload = callable<[{ game_id?: string }?], ApiResponse<CloudSaveResult>>("cloud_save_upload");
-export const cloudSaveDownload = callable<[{ game_id?: string }?], ApiResponse<CloudSaveResult>>("cloud_save_download");
+export const cloudSaveDownload = callable<
+  [{ game_id?: string; confirm_batch?: boolean; platform_token?: string; force?: boolean; root_choices?: Record<string, string> }?],
+  ApiResponse<CloudSaveResult>
+>("cloud_save_download");
 export const cloudSaveHistory = callable<[], ApiResponse<{ records: CloudSaveRecord[] }>>("cloud_save_history");
 
 /* ── 云存档 自动同步 callable ──────────── */
 
 export type SyncLaunchResult = {
-  status: "ok" | "offline" | "cloud_newer" | "conflict" | "first_play";
+  status:
+    | "ok"
+    | "offline"
+    | "timeout"
+    | "corrupt_manifest"
+    | "auth_error"
+    | "error"
+    | "cloud_newer"
+    | "conflict"
+    | "first_play"
+    | "no_change"
+    | "local_newer"
+    | "auto_downloaded"
+    | "need_confirm"
+    | "not_managed"
+    | "no_paths";
+  confirm_type?: string;
+  deferred?: boolean;
+  reason?: string;
+  game_id?: string;
+  cloud_id?: string;
+  title?: string;
   files_down?: number;
   files_up?: number;
+  count?: number;
   message?: string;
+  cloud_files?: { name: string; md5: string }[];
+  local_files?: { name: string; md5: string }[];
+  local_timestamp?: string;
+  cloud_timestamp?: string;
+  cloud_device?: string;
+  local_summary?: string;
+  cloud_summary?: string;
+  last_sync_at?: string;
+  pending_upload?: boolean;
+};
+
+export type SyncExitResult = {
+  status: "ok" | "offline" | "timeout" | "partial_error" | "error" | "pending" | "no_change" | "conflict_pending" | "no_paths";
+  files_up?: number;
+  count?: number;
+  blocked?: boolean;
+  pending_upload?: boolean;
+  message?: string;
+};
+
+export type CloudSavePendingEntry = {
+  game_id: string;
+  title?: string;
+  platform?: string;
+  type: string;
+  created_at: string;
+  local_timestamp?: string;
+  cloud_timestamp?: string;
+  cloud_device?: string;
+  local_device?: string;
+  local_count?: number;
+  cloud_count?: number;
+  local_summary?: string;
+  cloud_summary?: string;
+  last_sync_at?: string;
+  reason?: string;
   cloud_files?: { name: string; md5: string }[];
   local_files?: { name: string; md5: string }[];
 };
 
-export type SyncExitResult = {
-  status: "ok" | "offline" | "pending" | "no_change";
-  files_up?: number;
-  count?: number;
-  message?: string;
+export type CloudSavePendingUpload = {
+  game_id: string;
+  title?: string;
+  platform?: string;
+  pending_since?: string;
+  pending_reason?: string;
+  last_error?: string;
+  last_sync_at?: string;
+  retry_count?: number;
+};
+
+export type CloudSaveBackupEntry = {
+  backup_id: string;
+  game_key: string;
+  backup_path: string;
+  created_at: string;
+  file_count: number;
+  size_bytes: number;
+  files: { key: string; source_path: string; size_bytes: number }[];
+};
+
+export type CloudSaveScopePreview = {
+  platform_token?: string;
+  affected_games?: string[];
+  game_id: string;
+  title: string;
+  platform?: string;
+  cloud_id?: string;
+  has_rule: boolean;
+  rule_source?: string;
+  paths: string[];
+  file_count: number;
+  total_bytes: number;
+  skipped_count: number;
+  skipped?: { name: string; path?: string; size_bytes?: number; reason: string }[];
+  files?: string[];
+  newest_timestamp?: string;
+  pending_upload?: boolean;
+  has_conflict?: boolean;
+  last_sync_at?: string;
+  reason?: string;
 };
 
 export const cloudSaveSyncOnLaunch = callable<
-  [{ game_id?: string; appid?: number }],
+  [{ game_id?: string; appid?: number; source?: string; allow_live_overwrite?: boolean; flush_pending?: boolean }],
   ApiResponse<SyncLaunchResult>
 >("cloud_save_sync_on_launch");
 
@@ -290,9 +424,40 @@ export const cloudSaveSyncOnExit = callable<
 >("cloud_save_sync_on_exit");
 
 export const cloudSaveResolveConflict = callable<
-  [{ game_id: string; choice: "use_cloud" | "keep_local" }],
-  ApiResponse<{ status: string; chosen: string }>
+  [{ game_id: string; choice: "use_cloud" | "keep_local" | "keep_both"; root_choices?: Record<string, string> }],
+  ApiResponse<{ status: string; chosen: string; resolved?: boolean; verified?: boolean; backup_path?: string; count?: number; message?: string; pending_cleared?: boolean }>
 >("cloud_save_resolve_conflict");
+
+export const cloudSaveGetPending = callable<
+  [],
+  ApiResponse<{
+    pending: Record<string, CloudSavePendingEntry>;
+    pending_list: CloudSavePendingEntry[];
+    default_game_id: string;
+    pending_uploads: CloudSavePendingUpload[];
+    backups: CloudSaveBackupEntry[];
+  }>
+>("cloud_save_get_pending");
+
+export const cloudSavePreview = callable<
+  [{ game_id?: string }?],
+  ApiResponse<{ games: CloudSaveScopePreview[]; default_game_id: string }>
+>("cloud_save_preview");
+
+export const cloudSaveBackupsList = callable<
+  [{ game_id?: string }?],
+  ApiResponse<{ backups: CloudSaveBackupEntry[] }>
+>("cloud_save_backups_list");
+
+export const cloudSaveBackupRestore = callable<
+  [{ backup_path: string }],
+  ApiResponse<{ status: string; restored_files: number; backup_path: string; message?: string }>
+>("cloud_save_backup_restore");
+
+export const getBuildInfo = callable<
+  [{ frontend_version?: string; frontend_build_id?: string }?],
+  ApiResult<BuildInfo>
+>("get_build_info");
 
 /* ── 插件更新 callable (占位) ───────────── */
 
@@ -324,29 +489,73 @@ export const getPlatformGames = callable<
 
 /* ── 下载 ── */
 
+export type TaskStage =
+  | "downloading"
+  | "paused"
+  | "verifying"
+  | "extracting"
+  | "importing"
+  | "awaiting_steam_sync"
+  | "awaiting_verification"
+  | "complete"
+  | "failed"
+  | "cancelled";
+
+export type TaskOutcome = "in_progress" | "success" | "failed" | "paused" | "cancelled" | "needs_action";
+
+export type EngineHealth = {
+  status: "healthy" | "degraded" | "disconnected" | "stopped";
+  consecutive_failures: number;
+  last_success_at: number;
+  last_error?: string;
+  ready?: boolean;
+};
+
 export interface DownloadTask {
   task_id: string; gid: string; game_id: string; game_title: string;
   file_name: string; file_size: number; status: string;
   progress: number; speed: number; completed: number; total: number;
   error: string;
+  revision?: number;
+  phase?: TaskStage;
+  stage?: TaskStage | string;
+  outcome?: TaskOutcome;
+  allowed_actions?: string[];
+  updated_at?: number;
+  request_id?: string;
+  error_category?: string;
+  error_code?: string;
+  file_names?: string[];
+  failed_archive?: string;
+  first_failed_file?: string;
+  verify_status?: string;
+  staging_dir?: string;
+  staging_bytes?: number;
   pending_count?: number;
   active_file?: string;
   file_path?: string;
   rom_path?: string;
   has_extracted_archives?: boolean;
+  // 多包与分片信息
+  archive_index?: number;
+  archive_total?: number;
+  archive_name?: string;
   // 自动解压
   extract_task_id?: string;
-  extract_status?: string;    // "running" | "complete" | "failed"
+  extract_status?: string;    // "running" | "complete" | "failed" | "cancelled"
   extract_progress?: number;  // 0–100
   extract_file?: string;      // 当前解压文件名
   extract_error?: string;
   extract_output?: string;    // 解压输出目录
   // Steam 导入
-  import_status?: string;     // "discovering" | "importing" | "applying" | "complete" | "failed"
+  import_status?: string;     // "discovering" | "need_shortcut" | "importing" | "applying" | "awaiting_steam_sync" | "awaiting_verification" | "config_failed" | "complete" | "failed"
   import_error?: string;
   steam_appid?: number;
   steam_exe?: string;
   compat_tool?: string;
+  steam_imported?: boolean;
+  verified_playable?: boolean;
+  shortcut_candidates?: { appid: number; app_name?: string; exe?: string; launch_options?: string; start_dir?: string }[];
 }
 
 /** 把后端、网盘或 aria2 的原始错误转成可操作的中文；已经可读的中文原样保留。 */
@@ -408,26 +617,80 @@ export function formatDownloadErrorMessage(raw: string): string {
   return "下载失败，请检查网络或网盘登录状态后重试";
 }
 
+export type DownloadVolumeInfo = {
+  path: string;
+  mount_point?: string;
+  volume_id: string;
+  label: string;
+  is_removable: boolean;
+  mounted: boolean;
+  total_bytes: number;
+  free_bytes: number;
+  ok: boolean;
+};
+
+export type DownloadPreflight = {
+  download_bytes: number | null;
+  download_known: boolean;
+  install_bytes: number | null;
+  install_known: boolean;
+  staging_bytes: number | null;
+  same_volume: boolean;
+  same_volume_peak_bytes: number | null;
+  download_volume: DownloadVolumeInfo;
+  install_volume: DownloadVolumeInfo;
+  sufficient: boolean;
+  warnings: string[];
+  mounts?: StorageMount[];
+  removable_mounts?: StorageMount[];
+};
+
+export const downloadPreflight = callable<
+  [{
+    game_id?: string;
+    file_name?: string;
+    file_size?: number;
+    install_size_bytes?: number;
+    platform?: string;
+    has_archives?: boolean;
+    download_path?: string;
+    install_path?: string;
+  }],
+  ApiResponse<DownloadPreflight>
+>("download_preflight");
+
 export const downloadStart = callable<
-  [{ share_url: string; file_id?: string; file_name?: string; file_size?: number;
-     game_id?: string; game_title?: string; access_code?: string;
-     openpath?: string; platform?: string }],
+  [{
+    share_url: string;
+    file_id?: string;
+    file_name?: string;
+    file_size?: number;
+    game_id?: string;
+    game_title?: string;
+    access_code?: string;
+    openpath?: string;
+    platform?: string;
+    request_id?: string;
+    download_path?: string;
+    install_path?: string;
+    install_size_bytes?: number;
+  }],
   ApiResponse<DownloadTask>
 >("download_start");
 
 export const downloadPoll = callable<
   [{ task_id: string }],
-  ApiResponse<DownloadTask>
+  ApiResponse<DownloadTask & { engine_health?: EngineHealth }>
 >("download_poll");
 
 export const downloadList = callable<
   [],
-  ApiResponse<{ tasks: DownloadTask[] }>
+  ApiResponse<{ tasks: DownloadTask[]; engine_health?: EngineHealth; server_ts?: number }>
 >("download_list");
 
 export const downloadCancel = callable<
-  [{ task_id: string }],
-  ApiResponse<{ cancelled: boolean }>
+  [{ task_id: string; request_id?: string }],
+  ApiResponse<{ cancelled: boolean; request_cancelled?: boolean }>
 >("download_cancel");
 
 export const getPendingArtwork = callable<
@@ -435,9 +698,10 @@ export const getPendingArtwork = callable<
   ApiResponse<{ grid?: ArtworkAsset; hero?: ArtworkAsset; logo?: ArtworkAsset } | null>
 >("get_pending_artwork");
 
+export const steamCheckImportAccount = callable<[{ task_id: string }], ApiResponse<{ account_id: string }>>("steam_check_import_account");
 export const importApplied = callable<
-  [{ task_id: string; error?: string }],
-  ApiResponse<{ ok: boolean }>
+  [{ task_id: string; error?: string; compat_applied?: boolean }],
+  ApiResponse<{ ok: boolean; steam_imported?: boolean; verified_playable?: boolean; config_failed?: boolean }>
 >("import_applied");
 
 export const downloadPause = callable<
@@ -449,6 +713,58 @@ export const downloadResume = callable<
   [{ task_id: string }],
   ApiResponse<DownloadTask>
 >("download_resume");
+
+export const downloadRetry = callable<
+  [{ task_id: string }],
+  ApiResponse<DownloadTask>
+>("download_retry");
+
+export const downloadSwitchSource = callable<
+  [{ task_id: string; share_url: string; access_code?: string }],
+  ApiResponse<DownloadTask>
+>("download_switch_source");
+
+export const downloadVerifyArchives = callable<
+  [{ task_id: string }],
+  ApiResponse<{ verified: boolean; category: string; first_failed_file: string; failed_archive?: string; message: string }>
+>("download_verify_archives");
+
+export const downloadExtractCancel = callable<
+  [{ task_id: string }],
+  ApiResponse<DownloadTask>
+>("download_extract_cancel");
+
+export const downloadCleanupStaging = callable<
+  [{ task_id: string }],
+  ApiResponse<{ freed_bytes: number; task: DownloadTask }>
+>("download_cleanup_staging");
+
+export type DownloadCleanupPreviewFile = { path: string; size_bytes: number };
+export type DownloadCleanupResult = {
+  preview: boolean;
+  files?: DownloadCleanupPreviewFile[];
+  total_bytes?: number;
+  freed_bytes?: number;
+  deleted_paths?: string[];
+  skipped_details?: { path: string; reason: string }[];
+  failed_details?: { path: string; reason: string }[];
+  removed_record?: boolean;
+};
+
+export const downloadCleanupFiles = callable<
+  [{ task_id: string; preview?: boolean; remove_record?: boolean }],
+  ApiResponse<DownloadCleanupResult>
+>("download_cleanup_files");
+
+export const downloadReplacePackage = callable<
+  [{ task_id: string; file_name?: string }],
+  ApiResponse<DownloadTask>
+>("download_replace_package");
+
+export const downloadReconcileImport = callable<
+  [{ task_id: string; appid?: number }],
+  ApiResponse<DownloadTask>
+>("download_reconcile_import");
 
 /* ── 日志 ── */
 
@@ -501,23 +817,81 @@ export const playLaterRemove = callable<
 export const PAGE_SIZE = 30;
 
 /* Library workspace */
+export type ShortcutCandidate = {
+  appid: number;
+  app_name: string;
+  exe?: string;
+  launch_options?: string;
+  start_dir?: string;
+};
+export type LibrarySnapshotStatus = {
+  count: number;
+  latest_at: string;
+  latest_label: string;
+  latest_file_count: number;
+  reason?: string;
+};
 export type LibraryGame = InstalledGame & {
   platform?: string; game_type?: string; favorite: boolean; running: boolean;
   playtime_seconds: number; last_played: number; sessions: number;
-  available?: boolean; managed_files?: boolean; rom_path?: string;
+  available?: boolean;
+  availability_status?: "available" | "offline" | "missing_dir" | "missing_exe" | "missing_rom" | "missing_emulator" | "emulator_mismatch";
+  availability_reason?: string;
+  can_relocate?: boolean;
+  managed_files?: boolean;
+  rom_path?: string;
+  download_bytes?: number;
+  install_size_bytes?: number;
+  mount_root?: string;
+  manual_cover?: boolean;
+  manual_overrides?: string[];
+  shortcut_link_skipped?: boolean;
+  shortcut_candidates?: ShortcutCandidate[];
+  snapshot_status?: LibrarySnapshotStatus;
 };
 export type LaunchInfo = { game_id: string; title: string; appid: number; executable: string; start_dir: string; launch_options: string; compat_tool?: string; token?: string };
+export type EmulatorBackupEntry = {
+  backup_id: string;
+  kind: "config" | "firmware" | "removed_emulator" | "plugin_update";
+  platform?: string;
+  path: string;
+  size_bytes: number;
+  created_at: string;
+  retention_policy?: string;
+  restorable?: boolean;
+};
+export type EmulatorAffectedGame = {
+  game_id: string;
+  title: string;
+  steam_appid: number;
+  steam_exe: string;
+  rom_path: string;
+  launch_options: string;
+  can_auto_repair: boolean;
+  reason?: string;
+};
+export type EmulatorImpactPreview = {
+  platform: string;
+  current_executable: string;
+  affected_games: EmulatorAffectedGame[];
+};
 export type EmulatorDetail = {
   platform: string; name: string; adapter: string; icon: string; installed: boolean;
   executable: string; install_dir: string; external: boolean;
   checks: { label: string; path: string; ok: boolean }[];
   firmware_files: string[]; guidance: string; backup_count: number; latest_backup: string;
+  readiness_stage?: "not_found" | "program_found" | "needs_config" | "needs_launch_verify" | "verified_launch";
+  readiness_label?: string;
+  launch_verified?: boolean;
+  next_step?: string;
 };
 export const libraryDashboard = callable<[], ApiResponse<{ games: LibraryGame[]; show_playtime: boolean }>>("library_dashboard");
 export const libraryFavorite = callable<[{ game_id: string; favorite: boolean }], ApiResponse<{ ok: boolean }>>("library_favorite");
-export const libraryForget = callable<[{ game_id: string }], ApiResponse<{ ok: boolean }>>("library_forget");
+export const libraryForget = callable<[{ game_id: string; remove_shortcut?: boolean }], ApiResponse<{ ok: boolean; remove_shortcut?: boolean }>>("library_forget");
 export const libraryLaunchInfo = callable<[{ game_id: string }], ApiResponse<LaunchInfo>>("library_launch_info");
-export const libraryLinkShortcut = callable<[{ game_id: string; appid: number }], ApiResponse<{ ok: boolean }>>("library_link_shortcut");
+export const libraryRelocateGame = callable<[{ game_id: string; path: string }], ApiResponse<{ ok: boolean; game: LibraryGame }>>("library_relocate_game");
+export const libraryLinkShortcut = callable<[{ game_id: string; appid?: number; skip?: boolean; title?: string; cover_url?: string }], ApiResponse<{ ok: boolean; appid?: number; skipped?: boolean; managed_files?: boolean }>>("library_link_shortcut");
+export const libraryUpdateEntry = callable<[{ game_id: string; title?: string; cover_url?: string }], ApiResponse<{ ok: boolean; game: LibraryGame }>>("library_update_entry");
 export const libraryPrepareRom = callable<[{ platform: string; path: string }], ApiResponse<LaunchInfo>>("library_prepare_rom");
 export const libraryCommitImport = callable<[{ token: string; appid: number }], ApiResponse<{ ok: boolean }>>("library_commit_import");
 export const emulatorInventory = callable<[], ApiResponse<{ emulators: EmulatorDetail[] }>>("emulator_inventory");
@@ -526,13 +900,64 @@ export const emulatorConfigure = callable<[{ platform: string }], ApiResponse<{ 
 export const emulatorRestoreConfig = callable<[{ platform: string; backup: string }], ApiResponse<{ ok: boolean; messages: string[] }>>("emulator_restore_config");
 export const emulatorRemove = callable<[{ platform: string }], ApiResponse<{ ok: boolean; message: string; backup: string; appids: number[] }>>("emulator_remove");
 export const emulatorPrepareShortcut = callable<[{ platform: string }], ApiResponse<LaunchInfo>>("emulator_prepare_shortcut");
-
+export const emulatorMarkVerified = callable<[{ platform: string }], ApiResponse<EmulatorDetail>>("emulator_mark_verified");
+export const emulatorImpactPreview = callable<[{ platform: string; new_executable?: string }], ApiResponse<EmulatorImpactPreview>>("emulator_impact_preview");
+export const emulatorRepairShortcuts = callable<[{ platform: string; game_ids?: string[]; confirm: boolean }], ApiResponse<{ updated_count: number; skipped: { game_id: string; reason: string }[]; updated_games: string[] }>>("emulator_repair_shortcuts");
 export const emulatorImportFirmware = callable<[{ platform: string; path: string }], ApiResponse<{ ok: boolean; message: string }>>("emulator_import_firmware");
+export const toolboxBackupsList = callable<[], ApiResult<{ backups: EmulatorBackupEntry[] }>>("toolbox_backups_list");
+export const toolboxBackupDelete = callable<[{ kind: string; backup_id: string; platform?: string }], ApiResult<{ deleted: boolean; freed_bytes: number }>>("toolbox_backup_delete");
 
 /* ── 掌机管家 Toolbox ───────────────────── */
 
-export type StorageOrphanCompat = { appid: string | number; size_bytes: number; has_saves: boolean; path: string };
-export type StorageOrphanShader = { appid: string | number; size_bytes: number; path: string };
+export type StorageOrphanCompat = {
+  appid: string | number;
+  size_bytes: number;
+  has_saves: boolean;
+  path: string;
+  save_status?: "has_saves" | "unidentified_saves" | "empty_prefix";
+  unidentified_count?: number;
+  keep_by_default?: boolean;
+  volume_id?: string;
+  volume_label?: string;
+  canonical_path?: string;
+  preview_token?: string;
+};
+export type StorageOrphanShader = {
+  appid: string | number;
+  size_bytes: number;
+  path: string;
+  volume_id?: string;
+  volume_label?: string;
+  canonical_path?: string;
+  preview_token?: string;
+};
+export type StorageLibraryStatus = {
+  path: string;
+  label?: string;
+  volume_id?: string;
+  online: boolean;
+};
+export type StorageQuarantineItem = {
+  quarantine_id: string;
+  appid: string;
+  original_path: string;
+  size_bytes: number;
+  created_at: string;
+};
+export type StorageVolume = {
+  volume_id: string;
+  label: string;
+  mount_path: string;
+  is_removable: boolean;
+  online: boolean;
+  disk_total_bytes: number;
+  disk_free_bytes: number;
+  steam_shadercache_bytes: number;
+  steam_compatdata_bytes: number;
+  orphaned_shadercache_bytes: number;
+  orphaned_compatdata_bytes: number;
+  library_paths: string[];
+};
 export type StorageProton = { name: string; path: string; is_ge: boolean; size_bytes: number };
 export type StorageOverview = {
   disk_total_bytes: number;
@@ -546,8 +971,25 @@ export type StorageOverview = {
   orphaned_compatdata: StorageOrphanCompat[];
   orphaned_shadercache: StorageOrphanShader[];
   protons: StorageProton[];
+  libraries?: StorageLibraryStatus[];
+  offline_libraries?: StorageLibraryStatus[];
+  volumes?: StorageVolume[];
+  quarantine_items?: StorageQuarantineItem[];
+  cached?: boolean;
+  throttled?: boolean;
 };
-export type StorageCleanResult = { freed_bytes: number; cleaned: string[]; skipped: string[] };
+export type StorageCleanVolumeFreed = { volume_id: string; label: string; freed_bytes: number };
+export type StorageCleanDetail = { target?: string; appid?: string; path?: string; reason: string };
+export type StorageCleanResult = {
+  freed_bytes: number;
+  freed_by_volume?: StorageCleanVolumeFreed[];
+  cleaned: string[];
+  skipped: string[];
+  skipped_details?: StorageCleanDetail[];
+  failed_details?: StorageCleanDetail[];
+  needs_repreview?: boolean;
+  quarantined?: StorageQuarantineItem[];
+};
 export type CoverRepairResult = { total: number; already_ok: number; repaired: number; failed: number; updated_records: number };
 export type DiscoveredEmulator = {
   platform: string;
@@ -557,6 +999,8 @@ export type DiscoveredEmulator = {
   launch_args?: string;
   rom_dirs: string[];
   already_configured: boolean;
+  readiness_stage?: "not_found" | "program_found" | "needs_config" | "needs_launch_verify" | "verified_launch";
+  readiness_label?: string;
 };
 export type DiscoveredRom = {
   platform: string;
@@ -566,8 +1010,45 @@ export type DiscoveredRom = {
   ext: string;
   already_imported: boolean;
 };
-export type SaveSnapshot = { snapshot_id: string; created_at: string; label: string; size_bytes: number; file_count: number };
-export type SaveSnapshotGame = { game_id: string; title: string; platform: string; save_paths: string[]; snapshots: SaveSnapshot[] };
+export type SaveSnapshot = {
+  snapshot_id: string;
+  created_at: string;
+  label: string;
+  size_bytes: number;
+  file_count: number;
+  scope?: "game" | "platform";
+  affected_games?: string[];
+  kind?: "manual" | "auto";
+  pinned?: boolean;
+};
+export type SaveSnapshotGame = {
+  game_id: string;
+  title: string;
+  platform: string;
+  save_paths: string[];
+  scope?: "game" | "platform";
+  affected_games?: string[];
+  snapshots: SaveSnapshot[];
+  orphaned?: boolean;
+  manual_count?: number;
+  manual_limit?: number;
+  manual_remaining?: number;
+  auto_count?: number;
+  auto_limit?: number;
+  auto_remaining?: number;
+};
+export type SnapshotRestorePreview = {
+  snapshot_id: string;
+  label: string;
+  created_at: string;
+  file_count: number;
+  size_bytes: number;
+  scope: "game" | "platform";
+  affected_games: string[];
+  files: string[];
+  preview_token: string;
+  backup_will_create: boolean;
+};
 export type ToolboxUpdate = {
   current_version: string;
   latest_version: string;
@@ -580,15 +1061,24 @@ export type ToolboxUpdate = {
   asset_size: number;
 };
 
-export const toolboxStorageOverview = callable<[], ApiResult<StorageOverview>>("toolbox_storage_overview");
-export const toolboxStorageClean = callable<[{ targets: string[]; orphan_appids?: string[] }], ApiResult<StorageCleanResult>>("toolbox_storage_clean");
+export const toolboxStorageOverview = callable<[{ force?: boolean }?], ApiResult<StorageOverview>>("toolbox_storage_overview");
+export const toolboxStorageClean = callable<[{
+  targets: string[];
+  orphan_appids?: string[];
+  orphan_items?: { appid: string; path: string; preview_token?: string; mode?: "quarantine" | "delete" }[];
+}], ApiResult<StorageCleanResult>>("toolbox_storage_clean");
+export const toolboxStorageQuarantineRestore = callable<[{ quarantine_id: string }], ApiResult<{ restored: boolean; path: string; files: number }>>("toolbox_storage_quarantine_restore");
 export const toolboxRepairCovers = callable<[{ force?: boolean }?], ApiResult<CoverRepairResult>>("toolbox_repair_covers");
 export const toolboxDiscoverEmulators = callable<[], ApiResult<{ emulators: DiscoveredEmulator[] }>>("toolbox_discover_emulators");
 export const toolboxApplyDiscoveredEmulator = callable<[{ platform: string; executable: string; rom_dir?: string }], ApiResult<{ platform: string; configured: boolean }>>("toolbox_apply_discovered_emulator");
 export const toolboxScanRoms = callable<[{ platform?: string; limit?: number }?], ApiResult<{ roms: DiscoveredRom[]; scanned_dirs: string[] }>>("toolbox_scan_roms");
 export const toolboxSaveSnapshotList = callable<[{ game_id?: string }?], ApiResult<{ games: SaveSnapshotGame[] }>>("toolbox_save_snapshot_list");
-export const toolboxSaveSnapshotCreate = callable<[{ game_id: string; label?: string }], ApiResult<SaveSnapshot>>("toolbox_save_snapshot_create");
-export const toolboxSaveSnapshotRestore = callable<[{ game_id: string; snapshot_id: string }], ApiResult<{ restored_files: number; backup_snapshot_id: string }>>("toolbox_save_snapshot_restore");
+export const toolboxSaveSnapshotPreview = callable<[{ game_id: string; snapshot_id: string }], ApiResult<SnapshotRestorePreview>>("toolbox_save_snapshot_preview");
+export const toolboxSaveSnapshotCreate = callable<[{ game_id: string; label?: string; pinned?: boolean }], ApiResult<SaveSnapshot>>("toolbox_save_snapshot_create");
+export const toolboxSaveSnapshotRestore = callable<[{ game_id: string; snapshot_id: string; expected_token?: string; allow_platform_scope?: boolean }], ApiResult<{ restored_files: number; backup_snapshot_id: string }>>("toolbox_save_snapshot_restore");
 export const toolboxSaveSnapshotDelete = callable<[{ game_id: string; snapshot_id: string }], ApiResult<{ deleted: boolean }>>("toolbox_save_snapshot_delete");
+export const toolboxSaveSnapshotPin = callable<[{ game_id: string; snapshot_id: string; pinned: boolean }], ApiResult<SaveSnapshot>>("toolbox_save_snapshot_pin");
+export const toolboxSaveSnapshotExport = callable<[{ game_id: string; snapshot_id: string; dest_dir?: string }], ApiResult<{ snapshot_id: string; archive_path: string; size_bytes: number }>>("toolbox_save_snapshot_export");
+export const toolboxSaveSnapshotRebind = callable<[{ source_game_id: string; target_game_id: string; snapshot_id?: string; confirm: boolean }], ApiResult<{ source_game_id: string; target_game_id: string; moved_count: number }>>("toolbox_save_snapshot_rebind");
 export const toolboxCheckUpdate = callable<[], ApiResult<ToolboxUpdate>>("toolbox_check_update");
 export const toolboxApplyUpdate = callable<[{ asset_url: string; sha256_url: string; expected_version: string }], ApiResult<{ updated: boolean; version: string; backup_path: string; needs_reload: boolean }>>("toolbox_apply_update");

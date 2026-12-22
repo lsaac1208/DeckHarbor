@@ -10,7 +10,7 @@ import { Navigation, Focusable, SteamSpinner } from "@decky/ui";
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { getPlatformGames } from "./api";
 import { GameCard, getLibraryFocusClassName } from "./library/GameCard";
-import { focusNavigableElementWithRetry } from "./library/focus";
+import { DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP, focusNavigableElementWithRetry } from "./library/focus";
 import type { CatalogItem } from "./api";
 
 export type EmulatorMode = "switch" | "ps1" | "ps2" | "ps3" | "psp" | "3ds" | "gba" | "nds" | "fc" | "md";
@@ -516,7 +516,7 @@ export function EmulatorTab(props: {
     const currentPosition = getCollectionGridVirtualPosition(currentIndex, columns);
     let nextIndex = -1;
 
-    if (button === 11) {
+    if (button === DIR_LEFT) {
       let bestColumn = -1;
       entries.forEach((_entry, index) => {
         const candidate = getCollectionGridVirtualPosition(index, columns);
@@ -527,7 +527,7 @@ export function EmulatorTab(props: {
         }
       });
       if (nextIndex < 0) return true;
-    } else if (button === 12) {
+    } else if (button === DIR_RIGHT) {
       let bestColumn = Number.POSITIVE_INFINITY;
       entries.forEach((_entry, index) => {
         const candidate = getCollectionGridVirtualPosition(index, columns);
@@ -538,7 +538,7 @@ export function EmulatorTab(props: {
         }
       });
       if (nextIndex < 0) return true;
-    } else if (button === 9) {
+    } else if (button === DIR_UP) {
       if (currentPosition.row <= 0) return false;
       let bestDistance = Number.POSITIVE_INFINITY;
       let bestColumn = Number.POSITIVE_INFINITY;
@@ -553,7 +553,7 @@ export function EmulatorTab(props: {
         }
       });
       if (nextIndex < 0) return true;
-    } else if (button === 10) {
+    } else if (button === DIR_DOWN) {
       let bestDistance = Number.POSITIVE_INFINITY;
       let bestColumn = Number.POSITIVE_INFINITY;
       entries.forEach((_entry, index) => {

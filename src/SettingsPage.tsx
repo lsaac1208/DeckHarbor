@@ -18,19 +18,22 @@ import type { ReactNode, CSSProperties, ComponentType } from "react";
 import { IoMdRefresh } from "react-icons/io";
 import {
   getSettings, setSettings as saveSettingsApi,
+  getBuildInfo,
   listMediaMounts, clearLogin,
   emulatorList, emulatorDownload, emulatorLaunchAppimage,
   uninstallEmulator,
   downloadPoll,
-  cloudSaveUpload, cloudSaveDownload, cloudSaveHistory,
+  cloudSaveHistory,
   baiduGetAuthUrl, baiduExchangeCode, baiduCheckLogin, baiduClearLogin,
   cloudProviderStatus, cloudSaveCredential, cloudClearCredential,
 } from "./api";
-import type { EmulatorInfo, DownloadTask, LoginState, CloudSaveRecord, CloudProviderCredentialStatus } from "./api";
+import type { EmulatorInfo, DownloadTask, LoginState, CloudSaveRecord, CloudProviderCredentialStatus, BuildInfo } from "./api";
+import { APP_VERSION, FRONTEND_BUILD_ID, pickRemovableMount } from "./toolboxModel";
 import { upsertDownload } from "./downloadStore";
 import { getDownloadPoller } from "./downloadPoller";
 import type { SettingsData, StorageMount } from "./api";
 import { setLoginState, useLoginState } from "./loginState";
+import CloudSyncWorkspace from "./CloudSyncWorkspace";
 import { readLog } from "./api";
 
 /* ── 工具函数 ────────────────────────── */
@@ -89,6 +92,8 @@ const EMPTY_SETTINGS: SettingsData = {
   show_freedeck_library_entry: true,
   screen_off_auto_suspend: false,
   cloud_save_auto_upload: true,
+  cloud_save_sync_on_launch: true,
+  cloud_save_auto_restore_on_install: false,
   cloud_save_provider: "",
   ui_language: "auto",
   library_tab_merge: true,
@@ -118,7 +123,7 @@ function BasicSettings({ settings, saving, mounts: _mounts, checkingMediaMounts,
   onUseDownloadDirFromMedia: () => void;
   onPickInstallDir: () => void;
   onUseInstallDirFromMedia: () => void;
-  savePatch: (patch: Partial<SettingsData>, toast?: string) => Promise<void>;
+  savePatch: (patch: Partial<SettingsData>, toast?: string) => Promise<boolean | void>;
 }) {
   const { t } = useI18n();
   return (
@@ -175,7 +180,7 @@ function BasicSettings({ settings, saving, mounts: _mounts, checkingMediaMounts,
 function RuntimeSettings({ settings, saving, savePatch }: {
   settings: SettingsData;
   saving: boolean;
-  savePatch: (patch: Partial<SettingsData>, toast?: string) => Promise<void>;
+  savePatch: (patch: Partial<SettingsData>, toast?: string) => Promise<boolean | void>;
 }) {
   const { t } = useI18n();
   return (
@@ -601,7 +606,7 @@ function LogViewer() {
 function InterfaceSettings({ settings, saving, savePatch }: {
   settings: SettingsData;
   saving: boolean;
-  savePatch: (patch: Partial<SettingsData>, toast?: string) => Promise<void>;
+  savePatch: (patch: Partial<SettingsData>, toast?: string) => Promise<boolean | void>;
 }) {
   const { t } = useI18n();
   const health = useLibraryTabMergeHealth();
@@ -616,7 +621,7 @@ function InterfaceSettings({ settings, saving, savePatch }: {
       <PanelSection title={t("settings.language")}>
         <PanelSectionRow>
           <SelectField
-            label={t("settings.language")}
+            label={t("settings.languageSelect")}
             selectedOption={settings.ui_language || "auto"}
             rgOptions={[
               { data: "auto", label: t("lang.auto") },
@@ -643,7 +648,7 @@ function InterfaceSettings({ settings, saving, savePatch }: {
       </PanelSection>
       <PanelSection title={t("settings.sgdb")}>
         <PanelSectionRow>
-          <TextField label={t("settings.sgdb")} description={t("settings.sgdbHint")} bIsPassword value={apiKey} disabled={saving} onChange={event => setApiKey(event.target.value)} />
+          <TextField label={t("settings.sgdbInputLabel")} description={t("settings.sgdbHint")} bIsPassword value={apiKey} disabled={saving} onChange={event => setApiKey(event.target.value)} />
         </PanelSectionRow>
         <PanelSectionRow>
           <ButtonItem disabled={saving} onClick={() => { void savePatch({ sgdb_api_key: apiKey.trim() }, t("settings.saved")); }}>{t("settings.sgdbSave")}</ButtonItem>
@@ -669,6 +674,7 @@ export default function SettingsPage() {
   const [settings, setSettings] = useState<SettingsData>(EMPTY_SETTINGS);
   const [mounts, setMounts] = useState<StorageMount[]>([]);
   const [checkingMediaMounts, setCheckingMediaMounts] = useState(false);
+  const [buildInfo, setBuildInfo] = useState<BuildInfo | null>(null);
 
   // 登录态
   const { login, loading: loginLoading } = useLoginState({ validateOnMount: true });
@@ -680,7 +686,11 @@ export default function SettingsPage() {
     try {
       const r = await getSettings();
       if (r?.status !== "success" || !r.data) throw new Error(r?.message || "设置加载失败");
-      setSettings(current => coalesceSettings(r.data, current));
+      setSettings(current => {
+        const next = coalesceSettings(r.data, current);
+        import("./syncQueue").then(({ syncTaskQueue }) => syncTaskQueue.syncFromSettings(next)).catch(() => {});
+        return next;
+      });
     } catch (error) {
       setLoadError(String((error as Error)?.message || error));
     } finally { setLoading(false); }
@@ -697,20 +707,33 @@ export default function SettingsPage() {
     }
   }, []);
 
-  useEffect(() => { loadSettings(); loadMounts(); }, []);
+  const loadBuildInfo = useCallback(async () => {
+    try {
+      const r = await getBuildInfo({ frontend_version: APP_VERSION, frontend_build_id: FRONTEND_BUILD_ID });
+      if (r?.status === "success" && r.data) setBuildInfo(r.data);
+    } catch {}
+  }, []);
+
+  useEffect(() => { loadSettings(); loadMounts(); void loadBuildInfo(); }, []);
 
   // ── 保存 ──
-  const savePatch = useCallback(async (patch: Partial<SettingsData>, toast?: string) => {
+  const savePatch = useCallback(async (patch: Partial<SettingsData>, toast?: string): Promise<boolean> => {
     setSaving(true);
     try {
       const r = await saveSettingsApi(patch);
       if (r?.status !== "success" || !r.data) throw new Error(r?.message || "设置保存失败");
-      setSettings(current => coalesceSettings({ ...current, ...r.data, ...patch }, current));
+      setSettings(current => {
+        const next = coalesceSettings({ ...current, ...r.data, ...patch }, current);
+        import("./syncQueue").then(({ syncTaskQueue }) => syncTaskQueue.syncFromSettings(next)).catch(() => {});
+        return next;
+      });
       window.dispatchEvent(new CustomEvent("newfreedeck-settings-changed", { detail: patch }));
       if (toast) toaster.toast({ title: t("settings.saved"), body: toast, duration: 2000 });
+      return true;
     } catch (e) {
       console.error("[NewFreedeck] saveSettings failed:", e);
       toaster.toast({ title: t("settings.saveFailed"), body: String((e as Error)?.message || e || t("settings.unknownError")), duration: 3000 });
+      return false;
     } finally {
       setSaving(false);
     }
@@ -755,11 +778,11 @@ export default function SettingsPage() {
     try {
       const mounts = await fetchMediaMounts();
       if (!mounts) return;
-      if (mounts.length <= 0) {
+      const m = pickRemovableMount(mounts);
+      if (!m) {
         toaster.toast({ title: "DeckHarbor", body: t("settings.mediaMissing") });
         return;
       }
-      const m = mounts[0];
       const target = `${String(m.path || "").trim()}/Game`;
       await savePatch({ download_path: target }, t("settings.downloadUpdated", { path: target }));
     } catch (error) {
@@ -771,11 +794,11 @@ export default function SettingsPage() {
     try {
       const mounts = await fetchMediaMounts();
       if (!mounts) return;
-      if (mounts.length <= 0) {
+      const m = pickRemovableMount(mounts);
+      if (!m) {
         toaster.toast({ title: "DeckHarbor", body: t("settings.mediaMissing") });
         return;
       }
-      const m = mounts[0];
       const target = `${String(m.path || "").trim()}/Game`;
       await savePatch({ install_path: target }, t("settings.installUpdated", { path: target }));
     } catch (error) {
@@ -799,7 +822,7 @@ export default function SettingsPage() {
 
   if (loading || loadError) {
     return <PageShell><PageHeader title={t("settings.title")} /><div className="nfd-content">
-      <div className={loadError ? "nfd-message is-error" : "nfd-message"}>{loadError || t("settings.loading")}</div>
+      <div role={loadError ? "alert" : "status"} className={loadError ? "nfd-message is-error" : "nfd-message"}>{loadError || t("settings.loading")}</div>
       {loadError && <ButtonItem onClick={() => void loadSettings()}>{t("settings.reload")}</ButtonItem>}
     </div></PageShell>;
   }
@@ -814,11 +837,17 @@ export default function SettingsPage() {
     { id: "runtime", title: t("settings.runtime"), content: <RuntimeSettings settings={s} saving={saving} savePatch={savePatch} /> },
     { id: "emulators", title: t("settings.emulators"), content: <EmulatorWorkspace /> },
     { id: "account", title: t("settings.account"), content: <AccountSettings login={login} loginLoading={loginLoading} clearingLogin={clearingLogin} onClearLogin={onClearLogin} saving={saving} /> },
-    { id: "cloud", title: t("settings.cloud"), content: <CloudSaveSettings saving={saving} savePatch={savePatch} /> },
+    { id: "cloud", title: t("settings.cloud"), content: <CloudSaveSettings settings={s} saving={saving} savePatch={savePatch} /> },
     { id: "logs", title: t("settings.logs"), content: <LogViewer /> },
+    { id: "about", title: t("settings.about"), content: <AboutBuildSettings buildInfo={buildInfo} onRefresh={loadBuildInfo} /> },
   ];
   return <PageShell>
     <PageHeader title={t("settings.title")} subtitle={t("settings.subtitle")} actions={<ButtonItem onClick={() => Navigation.Navigate(MY_LIBRARY_ROUTE)}>{t("settings.myGames")}</ButtonItem>} />
+    {buildInfo?.mixed_build && (
+      <div role="alert" className="nfd-message is-error" style={{ margin: "0 0 12px" }}>
+        {t("about.mixedWarning", { reasons: (buildInfo.mismatch_reasons || []).join("; ") || "version mismatch" })}
+      </div>
+    )}
     <div className="nfd-settings-body">
       <Focusable flow-children="column" role="navigation" className="nfd-settings-nav" aria-label={t("settings.nav")}>{pages.map(page => <ButtonItem key={page.id} className={activePage === page.id ? "is-active" : ""} onClick={() => setActivePage(page.id)}>{page.title}</ButtonItem>)}</Focusable>
       <div ref={contentRef} className="nfd-settings-content" role="region" aria-label={pages.find(page => page.id === activePage)?.title}>{pages.find(page => page.id === activePage)?.content}</div>
@@ -839,24 +868,30 @@ function formatDate(ts: string): string {
   }
 }
 
-function CloudSaveSettings({ saving, savePatch }: {
+function CloudSaveSettings({ settings, saving, savePatch }: {
+  settings: SettingsData;
   saving: boolean;
-  savePatch: (patch: Partial<SettingsData>, toast?: string) => Promise<void>;
+  savePatch: (patch: Partial<SettingsData>, toast?: string) => Promise<boolean>;
 }) {
   const { t } = useI18n();
-  const [uploading, setUploading] = useState(false);
-  const [downloading, setDownloading] = useState(false);
   const [history, setHistory] = useState<CloudSaveRecord[]>([]);
   const [historyLoaded, setHistoryLoaded] = useState(false);
-  const [lastMessage, setLastMessage] = useState("");
-  const [autoSync, setAutoSync] = useState(false);
+  const [autoUpload, setAutoUpload] = useState(Boolean(settings.cloud_save_auto_upload));
+  const [launchCheck, setLaunchCheck] = useState(settings.cloud_save_sync_on_launch !== false);
+  const [installRestore, setInstallRestore] = useState(Boolean(settings.cloud_save_auto_restore_on_install));
 
-  // 初始化 autoSync 状态（从 syncTaskQueue 读取持久值）
   useEffect(() => {
+    setAutoUpload(Boolean(settings.cloud_save_auto_upload));
+    setLaunchCheck(settings.cloud_save_sync_on_launch !== false);
+    setInstallRestore(Boolean(settings.cloud_save_auto_restore_on_install));
     import("./syncQueue").then(({ syncTaskQueue }) => {
-      setAutoSync(syncTaskQueue.autoSyncEnabled);
-    });
-  }, []);
+      syncTaskQueue.syncFromSettings(settings);
+    }).catch(() => {});
+  }, [
+    settings.cloud_save_auto_upload,
+    settings.cloud_save_sync_on_launch,
+    settings.cloud_save_auto_restore_on_install,
+  ]);
 
   const loadHistory = useCallback(async () => {
     try {
@@ -869,90 +904,58 @@ function CloudSaveSettings({ saving, savePatch }: {
 
   useEffect(() => { loadHistory(); }, [loadHistory]);
 
-  const onUpload = async () => {
-    setUploading(true);
-    setLastMessage("");
-    try {
-      const r = await cloudSaveUpload();
-      if (r?.data) {
-        const msg = r.data.message || `上传完成，共 ${r.data.count} 个存档包`;
-        toaster.toast({ title: "云存档", body: msg, duration: 3000 });
-        setLastMessage(msg);
-        await loadHistory();
-      } else {
-        setLastMessage(r?.message || "上传失败");
-        toaster.toast({ title: "云存档", body: r?.message || "上传失败", duration: 3000 });
-      }
-    } catch (e: any) {
-      setLastMessage("上传失败: " + (e?.message || "网络错误"));
-      toaster.toast({ title: "云存档", body: "上传失败", duration: 3000 });
-    } finally { setUploading(false); }
-  };
-
-  const onDownload = async () => {
-    setDownloading(true);
-    setLastMessage("");
-    try {
-      const r = await cloudSaveDownload();
-      if (r?.data) {
-        const msg = r.data.message || `下载完成，共 ${r.data.count} 个存档包`;
-        toaster.toast({ title: "云存档", body: msg, duration: 3000 });
-        setLastMessage(msg);
-        await loadHistory();
-      } else {
-        setLastMessage(r?.message || "下载失败");
-        toaster.toast({ title: "云存档", body: r?.message || "下载失败", duration: 3000 });
-      }
-    } catch (e: any) {
-      setLastMessage("下载失败: " + (e?.message || "网络错误"));
-      toaster.toast({ title: "云存档", body: "下载失败", duration: 3000 });
-    } finally { setDownloading(false); }
-  };
-
-  const onAutoSyncToggle = (v: boolean) => {
-    setAutoSync(v);
-    // 通知 syncTaskQueue 更新自动同步状态
-    import("./syncQueue").then(({ syncTaskQueue }) => {
-      syncTaskQueue.setAutoSyncEnabled(v);
-    });
+  const onToggleCloudFlag = async (
+    key: "cloud_save_auto_upload" | "cloud_save_sync_on_launch" | "cloud_save_auto_restore_on_install",
+    nextVal: boolean,
+    prevVal: boolean,
+    setter: (v: boolean) => void,
+  ) => {
+    setter(nextVal);
+    const ok = await savePatch({ [key]: nextVal } as Partial<SettingsData>);
+    if (!ok) {
+      setter(prevVal);
+      return;
+    }
     toaster.toast({
       title: t("settings.cloud"),
-      body: v ? t("settings.cloudOn") : t("settings.cloudOff"),
+      body: nextVal ? t("settings.cloudOn") : t("settings.cloudOff"),
       duration: 2000,
     });
   };
 
   return (
     <PageView title={t("settings.cloud")} fullPage={false}>
-      <PanelSection title={t("settings.cloudAuto")}>
+      <PanelSection title={t("settings.cloudAutoSection")}>
         <PanelSectionRow>
           <ToggleField
             label={t("settings.cloudAuto")}
             description={t("settings.cloudAutoHint")}
-            checked={autoSync}
-            onChange={onAutoSyncToggle}
-            disabled={false}
+            checked={autoUpload}
+            onChange={v => void onToggleCloudFlag("cloud_save_auto_upload", v, autoUpload, setAutoUpload)}
+            disabled={saving}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label={t("settings.cloudLaunchCheck")}
+            description={t("settings.cloudLaunchCheckHint")}
+            checked={launchCheck}
+            onChange={v => void onToggleCloudFlag("cloud_save_sync_on_launch", v, launchCheck, setLaunchCheck)}
+            disabled={saving}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label={t("settings.cloudInstallRestore")}
+            description={t("settings.cloudInstallRestoreHint")}
+            checked={installRestore}
+            onChange={v => void onToggleCloudFlag("cloud_save_auto_restore_on_install", v, installRestore, setInstallRestore)}
+            disabled={saving}
           />
         </PanelSectionRow>
       </PanelSection>
 
-      <PanelSection title={t("settings.cloudActions")}>
-        <PanelSectionRow>
-          <div style={{ display: "flex", flexDirection: "column", gap: 8, width: "100%" }}>
-            <ButtonItem onClick={onUpload} disabled={uploading || downloading || saving}>
-              {uploading ? t("settings.uploading") : t("settings.upload")}
-            </ButtonItem>
-            <ButtonItem onClick={onDownload} disabled={uploading || downloading || saving}>
-              {downloading ? t("settings.downloading") : t("settings.downloadCloud")}
-            </ButtonItem>
-          </div>
-        </PanelSectionRow>
-        {lastMessage && (
-          <PanelSectionRow>
-            <div style={{ fontSize: 12, color: "#8b929a", lineHeight: 1.5 }}>{lastMessage}</div>
-          </PanelSectionRow>
-        )}
-      </PanelSection>
+      <CloudSyncWorkspace onSynced={() => void loadHistory()} />
 
       <PanelSection title={t("settings.cloudHistory")}>
         {!historyLoaded ? (
@@ -985,6 +988,33 @@ function CloudSaveSettings({ saving, savePatch }: {
             </PanelSectionRow>
           ))
         )}
+      </PanelSection>
+    </PageView>
+  );
+}
+
+function AboutBuildSettings({ buildInfo, onRefresh }: { buildInfo: BuildInfo | null; onRefresh: () => Promise<void> }) {
+  const { t } = useI18n();
+  return (
+    <PageView title={t("settings.about")} fullPage={false}>
+      <PanelSection title="DeckHarbor">
+        <PanelSectionRow>
+          <div style={{ fontSize: 13, lineHeight: 1.7 }}>
+            <div>{t("about.frontendBuild", { version: buildInfo?.frontend_version || APP_VERSION, build: buildInfo?.frontend_build_id || FRONTEND_BUILD_ID })}</div>
+            <div>{t("about.backendBuild", { version: buildInfo?.backend_version || APP_VERSION, build: buildInfo?.backend_build_id || "-" })}</div>
+            {!!buildInfo?.git_commit && <div>{t("about.gitCommit", { commit: buildInfo.git_commit })}</div>}
+          </div>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <div className={buildInfo?.mixed_build ? "nfd-message is-error" : "nfd-muted"}>
+            {buildInfo?.mixed_build
+              ? t("about.mixedWarning", { reasons: (buildInfo.mismatch_reasons || []).join("; ") || "version mismatch" })
+              : t("about.buildConsistent")}
+          </div>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem onClick={() => void onRefresh()}>{t("common.refresh")}</ButtonItem>
+        </PanelSectionRow>
       </PanelSection>
     </PageView>
   );

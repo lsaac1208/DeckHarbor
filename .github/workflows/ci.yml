@@ -17,16 +17,51 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist/
+          if-no-files-found: error
   backend:
+    needs: frontend
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m unittest discover -s tests -v
       - run: python tools/check_public_repo.py
+      - name: Smoke-package candidate plugin archive
+        run: |
+          python - <<'PY'
+          import os, shutil, subprocess, sys, tempfile, zipfile
+          from pathlib import Path
+          sys.path.insert(0, str(Path('py_modules').resolve()))
+          import build_info
+          with tempfile.TemporaryDirectory() as tmp:
+              repo = Path(tmp) / 'repo'
+              shutil.copytree('.', repo, ignore=shutil.ignore_patterns('.git', 'node_modules', '.venv', '__pycache__'))
+              (repo / 'defaults' / 'bin').mkdir(parents=True, exist_ok=True)
+              for tool_name in ('aria2c', '7zz'):
+                  p = repo / 'defaults' / 'bin' / tool_name
+                  p.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+                  os.chmod(p, 0o755)
+              out_zip = Path(tmp) / 'DeckHarbor-smoke.zip'
+              subprocess.run([sys.executable, 'tools/package_plugin.py', str(out_zip)], cwd=repo, check=True)
+              stage = Path(tmp) / 'stage'
+              with zipfile.ZipFile(out_zip) as zf:
+                  zf.extractall(stage)
+              res = build_info.inspect_archive_consistency(stage / 'DeckHarbor')
+              assert not res['mixed_build'], res
+              assert (Path(tmp) / 'DeckHarbor-smoke.zip.sha256').is_file()
+              assert (Path(tmp) / 'DeckHarbor-smoke.zip.manifest.json').is_file()
+          PY
   rust:
     runs-on: ubuntu-latest
     steps:

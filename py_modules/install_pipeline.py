@@ -433,3 +433,156 @@ def find_emulator_appimage(platform: str, install_base: Optional[str] = None) ->
                 install_base = json.load(file).get("install_path")
         except (OSError, ValueError): pass
     return EmulatorManager(install_base or os.path.join(home, "FreedeckGames"), state_dir).executable(normalize_platform(platform))
+
+
+class BoundedOutputTail:
+    """有界输出环形缓冲：仅保留最近行，防止大量 7zz 报错日志阻塞内存 (D03)。"""
+
+    def __init__(self, *, max_lines: int = 120, max_chars: int = 16384):
+        self._max_lines = max(1, int(max_lines))
+        self._max_chars = max(256, int(max_chars))
+        self._chunks: List[str] = []
+        self._total_chars = 0
+
+    def append(self, text: str) -> None:
+        if not text:
+            return
+        self._chunks.append(text)
+        self._total_chars += len(text)
+        if self._total_chars > self._max_chars * 2:
+            joined = "".join(self._chunks)[-self._max_chars:]
+            self._chunks = [joined]
+            self._total_chars = len(joined)
+
+    def text(self) -> str:
+        joined = "".join(self._chunks)
+        if len(joined) > self._max_chars:
+            joined = joined[-self._max_chars:]
+        lines = joined.splitlines()
+        if len(lines) > self._max_lines:
+            lines = lines[-self._max_lines:]
+        return "\n".join(lines)
+
+
+_FIRST_FILE_PATTERNS = (
+    re.compile(r"(?im)(?:data\s+error|crc\s+failed|checksum\s+error|headers?\s+error|cannot\s+open(?:\s+file)?)\s*(?:in\s+encrypted\s+file)?\s*[:：]\s*(.+?)\s*$"),
+    re.compile(r"(?im)ERROR:\s*(?:CRC Failed|Data Error[^:]*)\s*[:：]\s*(.+?)\s*$"),
+    re.compile(r"(?im)Extracting\s+(.+?)\s+Data\s+Error\b"),
+)
+
+
+def extract_first_failed_file(output_text: str) -> str:
+    """从 7zz/归档日志中提取首个失败成员文件名或分卷名 (D04)。"""
+    text = str(output_text or "")
+    for pat in _FIRST_FILE_PATTERNS:
+        m = pat.search(text)
+        if m:
+            candidate = str(m.group(1) or "").strip().strip("'\"")
+            if candidate:
+                return candidate
+    m_vol = re.search(r"(?im)(?:Missing|Cannot\s+find|Can(?:'|not)\s+open)\s+volume\s*[:：]?\s*([^\r\n]+)", text)
+    if m_vol:
+        return str(m_vol.group(1) or "").strip().strip("'\"")
+    return ""
+
+
+def classify_extract_error(
+    output_text: str,
+    returncode: int,
+    archive_path: str = "",
+    *,
+    free_bytes: Optional[int] = None,
+    stalled: bool = False,
+    cancelled: bool = False,
+) -> Dict[str, Any]:
+    """区分损坏数据、缺卷、密码错误、空间不足、无进展与用户取消，避免盲试密码 (D03/D04)。"""
+    pkg_name = os.path.basename(archive_path) if archive_path else ""
+    text = str(output_text or "")
+    low = text.lower()
+    failed_file = extract_first_failed_file(text)
+
+    if cancelled:
+        return {
+            "category": "cancelled",
+            "message": f"解压已安全取消（{pkg_name}）" if pkg_name else "解压已安全取消",
+            "first_failed_file": failed_file,
+            "retry_passwords": False,
+        }
+    if stalled:
+        return {
+            "category": "stalled",
+            "message": f"解压长时间无进展，已中止并回收子进程（{pkg_name}）" if pkg_name else "解压长时间无进展，已中止并回收子进程",
+            "first_failed_file": failed_file,
+            "retry_passwords": False,
+        }
+    if (
+        "no space left on device" in low
+        or "not enough space" in low
+        or "disk full" in low
+        or "there is not enough space on the disk" in low
+        or (free_bytes is not None and int(free_bytes) <= 0)
+    ):
+        return {
+            "category": "disk_full",
+            "message": f"目标磁盘空间不足，无法继续解压（{pkg_name}）" if pkg_name else "目标磁盘空间不足，无法继续解压",
+            "first_failed_file": failed_file,
+            "retry_passwords": False,
+        }
+    if (
+        "missing volume" in low
+        or "cannot find volume" in low
+        or "can not open the file as archive" in low
+        or "cannot open the file as archive" in low
+        or "unexpected end of archive" in low
+        or "unexpected end of data" in low
+    ):
+        hint = f"（缺少或损坏分卷：{failed_file}）" if failed_file else (f"（{pkg_name}）" if pkg_name else "")
+        return {
+            "category": "missing_volume",
+            "message": f"分卷缺失或归档头损坏，请补下或校验安装包{hint}",
+            "first_failed_file": failed_file or pkg_name,
+            "retry_passwords": False,
+        }
+    # 区分"错密码导致的 Wrong password" vs "非加密/纯单个成员 CRC Data Error"
+    if "wrong password" in low or "can not open encrypted archive" in low:
+        return {
+            "category": "wrong_password",
+            "message": f"压缩包解压密码错误或缺失，请核对游戏备注（{pkg_name}）" if pkg_name else "压缩包解压密码错误或缺失",
+            "first_failed_file": failed_file,
+            "retry_passwords": True,
+        }
+    if "data error" in low or "crc failed" in low or "sub items errors" in low or "headers error" in low:
+        target = failed_file or pkg_name
+        return {
+            "category": "corrupt_data",
+            "message": f"文件校验失败或压缩包损坏（{target}），请校验安装包、替换包或重下对应分卷",
+            "first_failed_file": target,
+            "retry_passwords": False,
+        }
+    return {
+        "category": "extract_failed",
+        "message": f"解压失败（退出码 {returncode}" + (f"，{pkg_name}）" if pkg_name else "）"),
+        "first_failed_file": failed_file or pkg_name,
+        "retry_passwords": False,
+    }
+
+
+def compute_multi_archive_progress(
+    archive_sizes: List[int],
+    current_index: int,
+    current_pct: float,
+    previous_overall_pct: float = 0.0,
+) -> float:
+    """按全部分卷/压缩包已知体积加权汇总单调进度；未知体积时均权计算 (D16)。"""
+    count = len(archive_sizes)
+    if count <= 0:
+        return min(99.0, max(float(previous_overall_pct or 0.0), float(current_pct or 0.0)))
+    idx = max(0, min(count - 1, int(current_index)))
+    pct = max(0.0, min(100.0, float(current_pct or 0.0)))
+    weights = [max(0, int(s or 0)) for s in archive_sizes]
+    if any(w <= 0 for w in weights):
+        weights = [1] * count
+    total_w = sum(weights)
+    completed_w = sum(weights[:idx]) + weights[idx] * (pct / 100.0)
+    overall = round(min(99.0, completed_w * 100.0 / max(1, total_w)), 1)
+    return max(float(previous_overall_pct or 0.0), overall)

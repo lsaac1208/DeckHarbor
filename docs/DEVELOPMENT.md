@@ -24,14 +24,14 @@ python3 -m unittest discover -s tests -v
 - aria2：https://github.com/aria2/aria2
 - 7-Zip：https://www.7-zip.org/download.html
 
-可选原生核心：安装 Rust 与 C 工具链后运行 `bash build_rust.sh`。脚本会把构建结果复制到 `py_modules/libnewfreedeck_core.so`；仓库忽略本机链接库和 Cargo 临时配置。
+若需要自动发现 PC 游戏的启动文件，请准备原生核心。安装 Rust 与 C 工具链后运行 `bash build_rust.sh`。脚本会把构建结果复制到 `py_modules/libnewfreedeck_core.so`；仓库忽略本机链接库和 Cargo 临时配置。
 
 云存档匹配需要 Ludusavi 清单。项目原有大体积清单未纳入 Git，可从 https://github.com/mtkennerly/ludusavi-manifest 核对版本和许可后准备 `defaults/ludusavi_manifest.yaml` / JSON；不使用该功能时无需把清单混进源码。
 
 完成运行依赖和前端构建后：
 
 ```sh
-python3 tools/package_plugin.py /tmp/DeckHarbor.v.0.5.4.zip
+python3 tools/package_plugin.py /tmp/DeckHarbor.v.1.0.4.zip
 ```
 
 脚本校验运行依赖、ZIP CRC 和逐文件内容，并生成 SHA-256 文件。插件包与源码包不同；外发二进制前还需完成第三方分发许可及相应源码准备。本仓库首次公开不上传旧本机 ZIP。

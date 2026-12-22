@@ -266,4 +266,209 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
                 result = await installed_games.handle_uninstall_game('game', protected_dirs=[str(root)])
                 self.assertEqual(result['status'], 'success'); self.assertFalse(game_dir.exists()); remove.assert_called_once_with('game')
 
+    async def test_a7_p0_s03_s04_cloud_save_mapping_and_conflict_exit_pause(self):
+        import hashlib
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        import cloud_save
+
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.dict(os.environ, {'HOME': temp, 'DECKY_USER_HOME': temp, 'DECKY_PLUGIN_SETTINGS_DIR': temp}), \
+             patch.object(plugin, '_state_dir', return_value=temp):
+            root = Path(temp)
+            compat = root / '.local/share/Steam/steamapps/compatdata/123456/pfx/drive_c/users/steamuser'
+            locallow_save = compat / 'AppData/LocalLow/Studio/Hollow/user1.dat'
+            roaming_save = compat / 'AppData/Roaming/Studio/Hollow/user1.dat'
+            inst_dir = root / 'FreedeckGames/Hollow'
+            locallow_save.parent.mkdir(parents=True, exist_ok=True)
+            roaming_save.parent.mkdir(parents=True, exist_ok=True)
+            inst_dir.mkdir(parents=True, exist_ok=True)
+            locallow_save.write_bytes(b'LOCALLOW-V1')
+            roaming_save.write_bytes(b'ROAMING-V1')
+
+            installed_games.save_installed_games([{
+                'game_id': 'pc_hollow',
+                'title': 'Hollow',
+                'steam_appid': 123456,
+                'install_dir': str(inst_dir),
+                'game_type': 'pc',
+            }])
+            paths = cloud_save.resolve_pc_save_paths('Hollow', str(inst_dir), 123456)
+            self.assertGreaterEqual(len(paths), 2)
+
+            p = plugin.Plugin()
+            p._ok = True
+            p._session_mgr = types.SimpleNamespace(ensure_valid=AsyncMock(return_value=types.SimpleNamespace(cookie='COOKIE=1')))
+            p._tianyi = object()
+            uploaded_payloads: dict[str, bytes] = {}
+            uploaded_manifests: list[dict] = []
+
+            async def fake_upload(_cred, local_path, remote_name, _folder):
+                data = Path(local_path).read_bytes()
+                uploaded_payloads[remote_name] = data
+                return {'file_id': remote_name, 'md5': hashlib.md5(data).hexdigest()}
+
+            async def fake_upload_manifest(_cred, _dir_id, files_md5, _game_id):
+                uploaded_manifests.append(files_md5)
+
+            with patch.object(cloud_save.CloudSyncEngine, '_ensure_game_dir', AsyncMock(return_value='dir1')), \
+                 patch.object(cloud_save.CloudSyncEngine, '_tianyi_list_dir', AsyncMock(return_value=[])), \
+                 patch.object(cloud_save.CloudSyncEngine, '_download_manifest_json', AsyncMock(return_value={})), \
+                 patch.object(cloud_save.CloudSyncEngine, '_tianyi_upload_file', side_effect=fake_upload), \
+                 patch.object(cloud_save.CloudSyncEngine, '_upload_manifest_json', side_effect=fake_upload_manifest):
+                up_res = await p.cloud_save_upload()
+            self.assertEqual(up_res['status'], 'success', up_res)
+            self.assertEqual(up_res['data']['count'], 2)
+            manifest = uploaded_manifests[-1]
+            self.assertEqual(len(manifest), 2)
+
+            # Corrupt/wipe both local files, then restore via Plugin().cloud_save_download() -> exact roots must recover
+            locallow_save.unlink()
+            roaming_save.unlink()
+            app = web.Application()
+            app.router.add_get('/dl', lambda req: web.Response(status=200, body=uploaded_payloads[req.query['fid']]))
+            async with TestServer(app) as srv:
+                with patch.object(cloud_save.CloudSyncEngine, '_ensure_game_dir', AsyncMock(return_value='dir1')), \
+                     patch.object(cloud_save.CloudSyncEngine, '_download_manifest_json', AsyncMock(return_value=manifest)), \
+                     patch.object(cloud_save.CloudSyncEngine, '_tianyi_get_download_url', AsyncMock(side_effect=lambda _c, fid, _d: str(srv.make_url(f'/dl?fid={fid}')))):
+                    dl_res = await p.cloud_save_download({'game_id': 'pc_hollow'})
+            self.assertEqual(dl_res['status'], 'success', dl_res)
+            self.assertEqual(locallow_save.read_bytes(), b'LOCALLOW-V1')
+            self.assertEqual(roaming_save.read_bytes(), b'ROAMING-V1')
+
+            # S04: Mark conflict pending -> cloud_save_sync_on_exit MUST pause without overwriting cloud
+            cloud_save.LocalIndex().mark_confirm(
+                'pc_hollow',
+                'conflict',
+                cloud_files=[{'name': 'k', 'md5': '111'}],
+                local_files=[{'name': 'k', 'md5': '222'}],
+            )
+            locallow_save.write_bytes(b'LOCALLOW-LOCAL-EDIT')
+            with patch.object(cloud_save.CloudSyncEngine, '_ensure_game_dir', AsyncMock(return_value='dir1')), \
+                 patch.object(cloud_save.CloudSyncEngine, '_tianyi_upload_file', AsyncMock()) as mock_up:
+                exit_res = await p.cloud_save_sync_on_exit({'appid': 123456})
+            self.assertEqual(exit_res['status'], 'success', exit_res)
+            self.assertEqual(exit_res['data'].get('status'), 'conflict_pending')
+            self.assertTrue(exit_res['data'].get('blocked'))
+            mock_up.assert_not_called()
+
+    async def test_a7_p0_l01_l03_l15_shortcuts_accounts_and_removal_separation(self):
+        from vdf import binary_dumps, binary_load
+
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.dict(os.environ, {'HOME': temp, 'DECKY_USER_HOME': temp, 'DECKY_PLUGIN_SETTINGS_DIR': temp}), \
+             patch.object(plugin, '_state_dir', return_value=temp):
+            root = Path(temp)
+            steam_root = root / '.local/share/Steam'
+            cfg_dir = steam_root / 'config'
+            cfg_dir.mkdir(parents=True)
+            u1_dir = steam_root / 'userdata/1001/config'
+            u2_dir = steam_root / 'userdata/1002/config'
+            u1_dir.mkdir(parents=True)
+            u2_dir.mkdir(parents=True)
+
+            # L03: Ambiguous loginusers.vdf with two mostrecent="1" accounts must halt writes
+            (cfg_dir / 'loginusers.vdf').write_text(
+                '"users"\n{\n'
+                '  "76561197960266729" { "PersonaName" "A" "MostRecent" "1" "Timestamp" "100" }\n'
+                '  "76561197960266730" { "PersonaName" "B" "MostRecent" "1" "Timestamp" "200" }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            p = plugin.Plugin()
+            p._downloads['t_ambig'] = {
+                'task_id': 't_ambig',
+                'game_id': 'pc_1',
+                'game_title': 'Demo',
+                'steam_exe': '/games/demo/Game.exe',
+                'file_name': 'Demo.zip',
+            }
+            ambig_res = await p.steam_finish_import({'task_id': 't_ambig', 'appid': 2000123456})
+            self.assertEqual(ambig_res['status'], 'error')
+            self.assertFalse((u1_dir / 'shortcuts.vdf').exists())
+            self.assertFalse((u2_dir / 'shortcuts.vdf').exists())
+
+            # L01: Distinct LaunchOptions & user non-plugin shortcut for same Exe must NEVER be merged
+            sc_path = u1_dir / 'shortcuts.vdf'
+            sc_path.write_bytes(binary_dumps({
+                'shortcuts': {
+                    '0': {'appid': 111, 'AppName': 'Demo', 'Exe': '"/games/demo/Game.exe"', 'StartDir': '"/games/demo"', 'LaunchOptions': ''},
+                    '1': {'appid': 222, 'AppName': 'Demo Mod', 'Exe': '"/games/demo/Game.exe"', 'StartDir': '"/games/demo"', 'LaunchOptions': '--mod'},
+                    '2': {'appid': 333, 'AppName': 'My Custom Name', 'Exe': '"/games/demo/Game.exe"', 'StartDir': '"/games/demo"', 'LaunchOptions': ''},
+                }
+            }))
+            installed_games.save_installed_games([
+                {'game_id': 'pc_1', 'title': 'Demo', 'steam_appid': 111, 'install_dir': str(root / 'unmanaged_demo'), 'managed_files': False},
+            ])
+            dedup = plugin._resolve_shortcut_duplicates(str(sc_path), '/games/demo/Game.exe', 'Demo', game_id='pc_1', managed_appid=111)
+            self.assertEqual(dedup['duplicates_removed'], 0)
+            after_vdf = binary_load(open(sc_path, 'rb'))['shortcuts']
+            self.assertEqual(len(after_vdf), 3)
+
+            # L15: unmanaged_files game refuses uninstall_files, while library_forget separates forget_only vs missing error
+            (root / 'unmanaged_demo').mkdir(parents=True)
+            marker = root / 'unmanaged_demo/data.bin'
+            marker.write_bytes(b'preserve')
+            uninst = await p.uninstall_game({'game_id': 'pc_1'})
+            self.assertEqual(uninst['status'], 'error')
+            self.assertTrue(marker.exists())
+            miss = await p.library_forget({'game_id': 'nonexistent', 'remove_shortcut': True})
+            self.assertEqual(miss['status'], 'error')
+            self.assertEqual(len(installed_games.load_installed_games()), 1)
+            ok_forget = await p.library_forget({'game_id': 'pc_1', 'remove_shortcut': False})
+            self.assertEqual(ok_forget['status'], 'success')
+            self.assertEqual(installed_games.load_installed_games(), [])
+            self.assertTrue(marker.exists())
+
+    async def test_a7_t05_detached_storage_settings_and_download_guard(self):
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.dict(os.environ, {'HOME': temp, 'DECKY_USER_HOME': temp, 'DECKY_PLUGIN_SETTINGS_DIR': temp}), \
+             patch.object(plugin, '_state_dir', return_value=temp):
+            detached_sd = '/run/media/deckharbor_nonexistent_sd_a7/Games'
+            Path(temp, 'settings.json').write_text(json.dumps({
+                'download_path': detached_sd,
+                'install_path': temp,
+            }))
+            # Changing unrelated UI setting must NOT create directory on detached SD stub or FreedeckGames defaults
+            with patch('os.makedirs') as mock_makedirs:
+                ok_ui = await self.p.set_settings({'ui_language': 'en'})
+            self.assertEqual(ok_ui['status'], 'success')
+            for call in mock_makedirs.call_args_list:
+                arg = str(call.args[0])
+                self.assertNotIn('deckharbor_nonexistent_sd_a7', arg)
+                self.assertNotIn('FreedeckGames', arg)
+
+            # Explicitly setting download_path to unmounted /run/media path must reject without mkdir
+            with patch('os.makedirs') as mock_makedirs:
+                bad_sd = await self.p.set_settings({'download_path': detached_sd})
+            self.assertEqual(bad_sd['status'], 'error')
+            for call in mock_makedirs.call_args_list:
+                arg = str(call.args[0])
+                self.assertNotIn('deckharbor_nonexistent_sd_a7', arg)
+
+            # download_start targeting detached SD stub must reject cleanly without makedirs
+            from cloud.models import CloudProviderId, ShareFile, ShareInfo
+            p_dl = plugin.Plugin()
+            p_dl._ok = True
+            p_dl._catalog_items = []
+            p_dl._engine = types.SimpleNamespace(ready=True, rpc=AsyncMock())
+            p_dl._session_mgr = types.SimpleNamespace(ensure_valid=AsyncMock(return_value=object()))
+            p_dl._tianyi = types.SimpleNamespace(
+                provider_id=CloudProviderId.TIANYI,
+                resolve_share=AsyncMock(return_value=ShareInfo(
+                    CloudProviderId.TIANYI, 'sh1', 's1', '', 'Game', [ShareFile('f1', 'Game.zip', 100, False)]
+                )),
+            )
+            with patch('os.makedirs') as mock_makedirs:
+                dl_bad = await p_dl.download_start({
+                    'share_url': 'https://cloud.189.cn/t/sh1',
+                    'file_name': 'Game.zip',
+                    'game_id': 'pc_detached',
+                    'game_title': 'Detached',
+                    'platform': 'pc',
+                })
+            self.assertEqual(dl_bad['status'], 'error')
+            for call in mock_makedirs.call_args_list:
+                self.assertNotIn('deckharbor_nonexistent_sd_a7', str(call.args[0]))
+
 if __name__ == '__main__': unittest.main()

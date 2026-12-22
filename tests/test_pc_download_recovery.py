@@ -448,11 +448,14 @@ class RollingDownloadCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         c1 = self.dl_dir / "FH5.z01.aria2"
         p1.write_bytes(b"valid-partial")
         c1.write_bytes(b"ctrl-meta")
+        from download_queue import _write_partmeta, partial_identity_for_item
+        _write_partmeta(str(p1), partial_identity_for_item(task["file_items"][0]))
 
         p2 = self.dl_dir / "FH5.z02"
         c2 = self.dl_dir / "FH5.z02.aria2"
         p2.write_bytes(b"x" * 2500)  # > expected 2000
         c2.write_bytes(b"ctrl-meta")
+        _write_partmeta(str(p2), partial_identity_for_item(task["file_items"][1]))
 
         await self.coord.start_task(task, self.rpc, link_fetcher, str(self.dl_dir), max_active_files=2)
 
@@ -690,6 +693,8 @@ class RollingDownloadCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         c2 = self.dl_dir / "Part2.z02.aria2"
         p2.write_bytes(b"keep-this-partial")
         c2.write_bytes(b"aria2-state")
+        from download_queue import _write_partmeta, partial_identity_for_item
+        _write_partmeta(str(p2), partial_identity_for_item(items[1]))
 
         task = {
             "task_id": "task-resume",
@@ -779,6 +784,8 @@ class RollingDownloadCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         cf = self.dl_dir / "Fallback.zip.aria2"
         pf.write_bytes(b"partial-bytes")
         cf.write_bytes(b"ctrl")
+        from download_queue import _write_partmeta, partial_identity_for_item
+        _write_partmeta(str(pf), partial_identity_for_item(items_fb[0]))
 
         task_fb = {"task_id": "t-fb", "status": "paused", "file_items": items_fb}
         fetcher2 = AsyncMock(return_value="https://download.cloud.189.cn/new-fb")
@@ -1091,6 +1098,460 @@ class RollingDownloadCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(items[0]["refresh_attempts"], 0)
         self.assertIn("UserStatusFreezed", task["error"])
         self.assertIn("冻结", task["error"])
+
+
+class PluginArchiveIsolationRegressionTests(unittest.TestCase):
+    """A7 / D01: Concurrent tasks with identical filenames stay isolated across download_start & delete_archive."""
+
+    def test_a7_p0_d01_concurrent_identical_pc_zip_and_protected_archives(self):
+        import importlib.util
+        import logging
+        import os
+        import types
+        from unittest.mock import patch
+        from cloud.models import CloudCredential, ShareInfo
+
+        decky_stub = types.SimpleNamespace(
+            logger=logging.getLogger("test_d01_gate"),
+            DECKY_PLUGIN_SETTINGS_DIR=tempfile.gettempdir(),
+            DECKY_PLUGIN_DIR=str(ROOT),
+            DECKY_USER_HOME=os.path.expanduser("~"),
+        )
+        spec = importlib.util.spec_from_file_location("plugin_d01_gate", ROOT / "main.py")
+        main_mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"decky": decky_stub}):
+            with patch("ctypes.CDLL", side_effect=OSError("test isolation")):
+                spec.loader.exec_module(main_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_root = Path(tmp) / "downloads"
+            inst_root = Path(tmp) / "installs"
+            dl_root.mkdir()
+            inst_root.mkdir()
+
+            p = object.__new__(main_mod.Plugin)
+            p._ok = True
+            p._unloading = False
+            p._downloads = {}
+            p._background_tasks = set()
+            p._start_background = lambda coro: coro.close() if hasattr(coro, "close") else None
+            p._settings_lock = asyncio.Lock()
+            p._dl_dir = str(dl_root)
+            p._inst_dir = str(inst_root)
+            p._get_dl_dir = lambda: str(dl_root)
+            p._install_base = lambda: str(inst_root)
+            p._catalog_item_cover = lambda _item: ""
+            p._download_store = DownloadTaskStore(os.path.join(tmp, "download_tasks.json"))
+            p._session_mgr = types.SimpleNamespace(
+                ensure_valid=AsyncMock(return_value=CloudCredential(CloudProviderId.TIANYI, cookie="COOKIE=1"))
+            )
+            p._baidu = None
+            p._catalog_items = [
+                {"game_id": "g_a", "title": "Game A", "platform": "pc", "file_name": "PC.zip", "down_url": "https://cloud.189.cn/t/shareA"},
+                {"game_id": "g_b", "title": "Game B", "platform": "pc", "file_name": "PC.zip", "down_url": "https://cloud.189.cn/t/shareB"},
+            ]
+
+            rpc = FakeAria2Rpc()
+            p._engine = types.SimpleNamespace(ready=True, rpc=rpc, start=AsyncMock())
+
+            shares = {
+                "https://cloud.189.cn/t/shareA": ShareInfo(
+                    CloudProviderId.TIANYI, "shareA", "s_a", "", "A", [ShareFile("fa1", "PC.zip", 100, False)]
+                ),
+                "https://cloud.189.cn/t/shareB": ShareInfo(
+                    CloudProviderId.TIANYI, "shareB", "s_b", "", "B", [ShareFile("fb1", "PC.zip", 200, False)]
+                ),
+            }
+            p._tianyi = types.SimpleNamespace(
+                provider_id=CloudProviderId.TIANYI,
+                resolve_share=AsyncMock(side_effect=lambda url, _c, access_code="": shares[url]),
+                fetch_direct_link=AsyncMock(side_effect=lambda *, file_id, share_id, credential: DirectLink(f"https://cdn.example/{share_id}/{file_id}")),
+            )
+
+            async def _run():
+                with patch.dict(os.environ, {"HOME": tmp, "DECKY_USER_HOME": tmp, "DECKY_PLUGIN_SETTINGS_DIR": tmp}), \
+                     patch.object(main_mod, "_state_dir", return_value=tmp):
+                    ra = await p.download_start({"share_url": "https://cloud.189.cn/t/shareA", "file_name": "PC.zip", "game_id": "g_a", "game_title": "Game A", "platform": "pc"})
+                    rb = await p.download_start({"share_url": "https://cloud.189.cn/t/shareB", "file_name": "PC.zip", "game_id": "g_b", "game_title": "Game B", "platform": "pc"})
+                    self.assertEqual(ra["status"], "success", ra)
+                    self.assertEqual(rb["status"], "success", rb)
+
+                    ta = p._downloads[ra["data"]["task_id"]]
+                    tb = p._downloads[rb["data"]["task_id"]]
+                    self.assertNotEqual(ta["download_dir"], tb["download_dir"])
+
+                    file_a = Path(ta["file_path"])
+                    file_b = Path(tb["file_path"])
+                    file_a.parent.mkdir(parents=True, exist_ok=True)
+                    file_b.parent.mkdir(parents=True, exist_ok=True)
+                    file_a.write_bytes(b"archive-A")
+                    file_b.write_bytes(b"archive-B")
+
+                    # Finish A, keep B paused/active; deleting A's archive removes ONLY A and preserves B
+                    ta["status"] = "complete"
+                    ta["extract_status"] = "complete"
+                    ta["has_extracted_archives"] = True
+                    ta["extracted_archive_paths"] = [str(file_a)]
+                    tb["status"] = "paused"
+
+                    del_a = await p.delete_archive({"file_path": str(file_a), "task_id": ta["task_id"]})
+                    self.assertEqual(del_a["status"], "success", del_a)
+                    self.assertFalse(file_a.exists())
+                    self.assertTrue(file_b.exists())
+                    self.assertEqual(file_b.read_bytes(), b"archive-B")
+
+                    # Empty task-isolated dir removed cleanly; now test hardlink & direct-launch ROM protection
+                    hard_dir = dl_root / "HardCheck"
+                    hard_dir.mkdir(parents=True, exist_ok=True)
+                    hard_src = hard_dir / "Hard.zip"
+                    hard_dst = dl_root / "KeepHard.zip"
+                    hard_src.write_bytes(b"hard")
+                    os.link(hard_src, hard_dst)
+                    del_hard = await p.delete_archive({"file_path": str(hard_src)})
+                    self.assertEqual(del_hard["status"], "success")
+                    self.assertEqual(del_hard["data"].get("skipped"), "shared_hardlink")
+                    self.assertTrue(hard_src.exists())
+
+                    xci_rom = dl_root / "DirectRom.xci"
+                    xci_rom.write_bytes(b"xci")
+                    import installed_games
+                    installed_games.save_installed_games([{"game_id": "sw_1", "rom_path": str(xci_rom)}])
+                    del_xci = await p.delete_archive({"file_path": str(xci_rom)})
+                    self.assertEqual(del_xci["status"], "success")
+                    self.assertEqual(del_xci["data"].get("skipped"), "direct_launch_rom")
+                    self.assertTrue(xci_rom.exists())
+
+            asyncio.run(_run())
+
+
+class Phase1060RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_b1_d17_store_schema_migration_backup_and_idempotency(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "download_tasks.json"
+            legacy_payload = {
+                "t_done": {
+                    "task_id": "t_done",
+                    "status": "complete",
+                    "extract_status": "complete",
+                    "import_status": "complete",
+                    "game_id": "g_done",
+                },
+                "t_import_interrupted": {
+                    "task_id": "t_import_interrupted",
+                    "status": "complete",
+                    "extract_status": "complete",
+                    "import_status": "importing",
+                    "steam_appid": 123456,
+                    "import_intent": {"game_id": "g_imp", "assigned_appid": 123456},
+                    "game_id": "g_imp",
+                },
+                "t_failed": {
+                    "task_id": "t_failed",
+                    "status": "failed",
+                    "error": "disk full",
+                },
+            }
+            store_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+            from download_queue import DownloadTaskStore, TASK_STORE_SCHEMA_VERSION
+
+            store = DownloadTaskStore(str(store_path))
+            first = store.load()
+            self.assertTrue((Path(tmp) / "download_tasks.backup-pre-v2.json").exists())
+            self.assertEqual(first["t_done"]["import_status"], "complete")
+            self.assertEqual(first["t_done"]["outcome"], "success")
+            self.assertEqual(first["t_import_interrupted"]["import_status"], "awaiting_verification")
+            self.assertEqual(first["t_failed"]["status"], "failed")
+            self.assertGreaterEqual(int(first["t_failed"].get("revision", 0)), 1)
+
+            raw_saved = json.loads(store_path.read_text(encoding="utf-8"))
+            self.assertEqual(raw_saved["schema_version"], TASK_STORE_SCHEMA_VERSION)
+
+            second = store.load()
+            self.assertEqual(set(second.keys()), set(first.keys()))
+            self.assertEqual(second["t_import_interrupted"]["import_status"], "awaiting_verification")
+
+    async def test_b2_d02_cross_source_and_revision_partial_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_dir = Path(tmp) / "downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            item_a = build_file_items(
+                [ShareFile(file_id="f1", name="Game.z01", size_bytes=1000, is_directory=False, remote_revision="rev-1")],
+                provider_id="tianyi",
+                share_id="share-A",
+                share_url="https://cloud.189.cn/t/A",
+            )[0]
+            task_a = {"task_id": "task-A", "target_volume_id": "vol-1", "file_items": [item_a]}
+            path_a = RollingDownloadCoordinator._prepare_item_disk(str(dl_dir), "Game.z01", item_a, task=task_a, download_dir=str(dl_dir))
+            Path(path_a).write_bytes(b"a" * 400)
+            Path(f"{path_a}.aria2").write_bytes(b"ctrl-a")
+
+            # Same name & exact same size from different share must quarantine partial + drop .aria2
+            item_b = build_file_items(
+                [ShareFile(file_id="f1", name="Game.z01", size_bytes=1000, is_directory=False, remote_revision="rev-1")],
+                provider_id="tianyi",
+                share_id="share-B",
+                share_url="https://cloud.189.cn/t/B",
+            )[0]
+            task_b = {"task_id": "task-B", "target_volume_id": "vol-1", "file_items": [item_b]}
+            path_b = RollingDownloadCoordinator._prepare_item_disk(str(dl_dir), "Game.z01", item_b, task=task_b, download_dir=str(dl_dir))
+            self.assertFalse(Path(f"{path_b}.aria2").exists())
+            stale_files = list(dl_dir.glob("Game.z01.stale-*"))
+            self.assertEqual(len(stale_files), 1)
+            self.assertEqual(stale_files[0].read_bytes(), b"a" * 400)
+
+            # Matching provider/share/file/revision/size preserves partial .aria2
+            Path(path_b).write_bytes(b"b" * 300)
+            Path(f"{path_b}.aria2").write_bytes(b"ctrl-b")
+            RollingDownloadCoordinator._prepare_item_disk(str(dl_dir), "Game.z01", item_b, task=task_b, download_dir=str(dl_dir))
+            self.assertTrue(Path(f"{path_b}.aria2").exists())
+
+    async def test_missing_or_invalid_metadata_is_never_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for n, meta in enumerate((None, "{not-json")):
+                name = f"old{n}.zip"
+                p = Path(tmp) / name
+                p.write_bytes(b"previous")
+                Path(str(p)+".aria2").write_bytes(b"partial")
+                if meta:
+                    Path(str(p)+".partmeta.json").write_text(meta)
+                RollingDownloadCoordinator._prepare_item_disk(tmp, name, {"name": name, "file_id": "new"})
+                self.assertFalse(p.exists())
+                self.assertFalse(Path(str(p)+".aria2").exists())
+                self.assertEqual(next(Path(tmp).glob(name+".stale-*")).read_bytes(), b"previous")
+
+    async def test_b2_d08_verify_completed_file_sizes_blocks_single_byte_mismatch(self):
+        import main as main_mod
+        from download_queue import DownloadTaskStore, verify_completed_file_sizes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_dir = Path(tmp) / "downloads"
+            inst_dir = Path(tmp) / "installs"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            inst_dir.mkdir(parents=True, exist_ok=True)
+
+            item = build_file_items(
+                [ShareFile(file_id="f1", name="Clip.zip", size_bytes=1024, is_directory=False)],
+                provider_id="tianyi",
+                share_id="sh1",
+                share_url="https://cloud.189.cn/t/sh1",
+                download_dir=str(dl_dir),
+                owner_task_id="t_d08",
+            )[0]
+            (dl_dir / "Clip.zip").write_bytes(b"x" * 1023)  # 1-byte truncated
+
+            task = {
+                "task_id": "t_d08",
+                "game_id": "pc_clip",
+                "platform": "pc",
+                "status": "complete",
+                "download_dir": str(dl_dir),
+                "file_names": ["Clip.zip"],
+                "file_items": [item],
+            }
+            ver = verify_completed_file_sizes(task, str(dl_dir))
+            self.assertFalse(ver["ok"])
+            self.assertEqual(ver["mismatches"][0]["actual"], 1023)
+            self.assertEqual(ver["mismatches"][0]["expected"], 1024)
+
+            p = object.__new__(main_mod.Plugin)
+            p._ok = True
+            p._downloads = {"t_d08": task}
+            p._catalog_items = []
+            p._get_dl_dir = lambda: str(dl_dir)
+            p._install_base = lambda: str(inst_dir)
+            p._download_store = DownloadTaskStore(str(Path(tmp) / "tasks.json"))
+            p._start_background = lambda coro: coro.close() if hasattr(coro, "close") else None
+
+            await p._auto_extract_impl("t_d08", task)
+            self.assertEqual(task["extract_status"], "failed")
+            self.assertEqual(task["error_category"], "size_mismatch")
+            self.assertEqual(task["first_failed_file"], "Clip.zip")
+
+    async def test_b4_d03_d04_d05_d06_d07_d16_7zz_and_staging_recovery(self):
+        import main as main_mod
+        import types
+        from unittest.mock import patch
+        from download_queue import DownloadTaskStore
+        from install_pipeline import compute_multi_archive_progress
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dl_dir = root / "downloads"
+            inst_dir = root / "installs"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            inst_dir.mkdir(parents=True, exist_ok=True)
+            seven_zip = root / "defaults/bin/7zz"
+            seven_zip.parent.mkdir(parents=True, exist_ok=True)
+            seven_zip.write_bytes(b"stub")
+
+            p = object.__new__(main_mod.Plugin)
+            p._ok = True
+            p._catalog_items = []
+            p._downloads = {}
+            p._background_tasks = set()
+            p._get_dl_dir = lambda: str(dl_dir)
+            p._install_base = lambda: str(inst_dir)
+            p._download_store = DownloadTaskStore(str(root / "tasks.json"))
+            p._start_background = lambda coro: coro.close() if hasattr(coro, "close") else None
+
+            # 1. D03: Large interleaved stdout & stderr finishes without pipe deadlock
+            script = (
+                "import sys\n"
+                "for i in range(600):\n"
+                "    sys.stdout.write(f'{min(99, i // 6)}% ' + ('O' * 500) + '\\n')\n"
+                "    sys.stderr.write(f'ERR-{i} ' + ('E' * 500) + '\\n')\n"
+                "sys.stdout.flush(); sys.stderr.flush()\n"
+            )
+            seen_pcts: list[float] = []
+            res_noisy = await p._run_7zz_command(
+                sys.executable,
+                [sys.executable, "-c", script],
+                on_progress=seen_pcts.append,
+                stall_timeout_sec=10.0,
+            )
+            self.assertTrue(res_noisy["ok"], res_noisy)
+            self.assertGreater(len(seen_pcts), 0)
+            self.assertLessEqual(len(res_noisy["output"]), 140000)
+
+            # 2. D04 + D05 + D06: CRC corruption stops password loop after 1 attempt, locates file, cleans old staging
+            pkg = dl_dir / "Game.part1.rar"
+            pkg.write_bytes(b"fake-rar")
+            task = {
+                "task_id": "t_crc",
+                "game_id": "pc_crc",
+                "platform": "pc",
+                "status": "complete",
+                "download_dir": str(dl_dir),
+                "file_names": ["Game.part1.rar"],
+                "file_path": str(pkg),
+                "archive_passwords": ["pw1", "pw2", "pw3"],
+            }
+            p._downloads["t_crc"] = task
+            stale_staging = inst_dir / ".staging" / "t_crc"
+            stale_staging.mkdir(parents=True, exist_ok=True)
+            (stale_staging / "old_junk.bin").write_bytes(b"JUNK" * 100)
+
+            call_count = 0
+
+            async def _fake_crc(*_a, **_kw):
+                nonlocal call_count
+                call_count += 1
+                return {
+                    "ok": False,
+                    "returncode": 2,
+                    "output": "ERROR: Data Error : Assets/level1.pak",
+                    "classification": {
+                        "category": "corrupt_data",
+                        "message": "压缩包数据损坏（Assets/level1.pak），无需更换密码，请校验安装包或重下该分包",
+                        "first_failed_file": "Assets/level1.pak",
+                        "retry_passwords": False,
+                    },
+                }
+
+            with patch.object(main_mod, "__file__", str(root / "main.py")), \
+                 patch.object(p, "_run_7zz_command", side_effect=_fake_crc):
+                await p._auto_extract_impl("t_crc", task)
+
+            self.assertEqual(call_count, 1)  # Never loops through remaining passwords on CRC Data Error
+            self.assertEqual(task["extract_status"], "failed")
+            self.assertEqual(task["error_category"], "corrupt_data")
+            self.assertEqual(task["first_failed_file"], "Assets/level1.pak")
+            self.assertFalse((stale_staging / "old_junk.bin").exists())  # Cleaned prior failed staging (D05)
+
+            # D05 cleanup_staging & D06 replace_package
+            (stale_staging / "partial_new.bin").write_bytes(b"NEW" * 50)
+            task["staging_dir"] = str(stale_staging)
+            clean_res = await p.download_cleanup_staging({"task_id": "t_crc"})
+            self.assertEqual(clean_res["status"], "success")
+            self.assertGreater(clean_res["data"]["freed_bytes"], 0)
+            self.assertFalse(stale_staging.exists())
+            self.assertTrue(pkg.exists())
+
+            # D04 missing first volume check
+            split_part2 = dl_dir / "MissingHead.z02"
+            split_part2.write_bytes(b"z02")
+            t_split = {
+                "task_id": "t_split",
+                "game_id": "pc_split",
+                "platform": "pc",
+                "status": "complete",
+                "download_dir": str(dl_dir),
+                "file_names": ["MissingHead.z02"],
+            }
+            p._downloads["t_split"] = t_split
+            await p._auto_extract_impl("t_split", t_split)
+            self.assertEqual(t_split["extract_status"], "failed")
+            self.assertEqual(t_split["error_category"], "missing_volume")
+
+            # D16 monotonic multi-archive progress
+            prog1 = compute_multi_archive_progress([1000, 3000], 0, 50.0, 0.0)
+            prog2 = compute_multi_archive_progress([1000, 3000], 1, 5.0, prog1)
+            prog3 = compute_multi_archive_progress([1000, 3000], 1, 100.0, prog2)
+            self.assertGreaterEqual(prog2, prog1)
+            self.assertGreaterEqual(prog3, prog2)
+            self.assertLessEqual(prog3, 99.0)
+
+            # D07 extract_cancel terminates active subprocess cleanly while preserving archive
+            proc_res = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", "import time; time.sleep(10)",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            p._ensure_task_runtime()
+            p._extract_procs["t_crc"] = proc_res
+            cancel_ext = await p.download_extract_cancel({"task_id": "t_crc"})
+            self.assertEqual(cancel_ext["status"], "success")
+            self.assertEqual(cancel_ext["data"]["error_category"], "cancelled")
+            self.assertTrue(pkg.exists())
+
+            # D03 stall watchdog kills silent hung 7zz process
+            stall_res = await p._run_7zz_command(
+                sys.executable,
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                stall_timeout_sec=0.12,
+            )
+            self.assertFalse(stall_res["ok"])
+            self.assertEqual(stall_res["classification"]["category"], "stalled")
+
+            # D06 download_verify_archives surfaces corrupt package; download_replace_package resets only target part
+            part2 = dl_dir / "Game.part2.rar"
+            part2.write_bytes(b"good-part2")
+            items_multi = build_file_items(
+                [
+                    ShareFile(file_id="f1", name="Game.part1.rar", size_bytes=len(pkg.read_bytes()), is_directory=False),
+                    ShareFile(file_id="f2", name="Game.part2.rar", size_bytes=len(part2.read_bytes()), is_directory=False),
+                ],
+                provider_id="tianyi",
+                share_id="sh-multi",
+                share_url="https://cloud.189.cn/t/multi",
+                download_dir=str(dl_dir),
+                owner_task_id="t_crc",
+            )
+            for it, fp in zip(items_multi, (pkg, part2)):
+                it["status"] = "complete"
+                it["disk_path"] = str(fp)
+            task["file_names"] = ["Game.part1.rar", "Game.part2.rar"]
+            task["file_items"] = items_multi
+            with patch.object(main_mod, "__file__", str(root / "main.py")), \
+                 patch.object(p, "_run_7zz_command", side_effect=_fake_crc):
+                ver_res = await p.download_verify_archives({"task_id": "t_crc"})
+            self.assertEqual(ver_res["status"], "success")
+            self.assertFalse(ver_res["data"]["verified"])
+            self.assertEqual(ver_res["data"]["category"], "corrupt_data")
+            self.assertEqual(ver_res["data"]["first_failed_file"], "Assets/level1.pak")
+
+            p._engine = types.SimpleNamespace(ready=False)
+            bad_choice = await p.download_replace_package({"task_id": "t_crc", "file_name": ver_res["data"]["first_failed_file"]})
+            self.assertEqual(bad_choice["status"], "error")
+            self.assertTrue(pkg.exists() and part2.exists())
+            self.assertEqual(ver_res["data"]["failed_archive"], "Game.part1.rar")
+            rep_res = await p.download_replace_package({"task_id": "t_crc", "file_name": ver_res["data"]["failed_archive"]})
+            self.assertNotIn("extract_task_id", task)
+            self.assertEqual(rep_res["status"], "success")
+            self.assertEqual(items_multi[0]["status"], "paused")
+            self.assertEqual(items_multi[1]["status"], "complete")
+            self.assertFalse(pkg.exists())
+            self.assertTrue(part2.exists())
 
 
 if __name__ == "__main__":

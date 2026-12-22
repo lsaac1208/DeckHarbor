@@ -1,89 +1,70 @@
 # DeckHarbor · 掌机港
 
-**在 SteamOS 中管理游戏库、发现游戏与配置模拟器的 Decky 插件。**
+在 Steam Deck 游戏模式里管理 PC 游戏、模拟器和存档。用手柄查看安装进度、修复 Steam 入口，或在切换存档前先留一份本地快照。
 
-基于 **NewFreedeck v0.3** 升级开发，当前版本 **0.5.4**。这是独立的二次开发版本，不是原项目、Valve 或 Decky 的官方发行版。
+[![构建与测试](https://github.com/lsaac1208/DeckHarbor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lsaac1208/DeckHarbor/actions/workflows/ci.yml)
+**[下载已发布的插件](https://github.com/lsaac1208/DeckHarbor/releases/latest)** · [安装与升级](docs/INSTALL.md) · [使用指南](docs/USAGE.md) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/lsaac1208/DeckHarbor/issues/new/choose)
 
-> **0.5.4 最新升级**：新增直链 / OpenList（AList）、夸克、123 云盘、城通网盘载具支持与凭据域隔离脱敏；重构 PC 多文件/分卷滚动下载队列、直链过期自动刷新与 `.aria2` 续传保留；修复 HTTP 400 / 天翼 `UserStatusFreezed` 误重试与报错提示、目录 `notes` 压缩包密码提取、`PC.zip` 通用名目录映射及失败后直接「重试安装」，并补充 Lime3DS / mGBA Steam Deck 手柄兼容。详见 [0.5.4 变更记录](CHANGELOG-0.5.4.md) · [0.5.3 变更记录](CHANGELOG-0.5.3.md) · [0.5.2 变更记录](CHANGELOG-0.5.2.md) · [0.5.1 变更记录](CHANGELOG-0.5.1.md) · [0.5.0 变更记录](CHANGELOG-0.5.0.md)。
+> **版本选择**
+>
+> 想直接安装，请在 [Releases](https://github.com/lsaac1208/DeckHarbor/releases) 中选择 `DeckHarbor.v.*.zip`。当前最新正式版为 **v0.5.3**。
+>
+> `main` 分支提供 **1.0.4 候选版源码**，请按[构建指南](docs/DEVELOPMENT.md)准备依赖并打包。GitHub 自动生成的 `Source code (zip)` 缺少运行文件，无法直接装入 Decky。
 
-![DeckHarbor 发现页面](docs/screenshots/discover.png)
+![在 DeckHarbor 发现页按平台浏览游戏](docs/screenshots/discover.png)
 
-> 图片由实际插件 React 组件和 Steam 原生控件渲染，使用公开游戏元数据与演示状态。不是私人游戏库截图，也不代表其中的游戏已安装或通过兼容性测试。[查看全部界面与截图说明](docs/screenshots/README.md)。
+*页面预览来自 v0.5.0 的实际组件和演示数据。新版界面细节有所调整。[查看全部 14 张预览及截图说明](docs/screenshots/README.md)*
 
-## 功能
+## 1.0.4 有哪些变化
 
-| 页面 | 功能 |
+| 遇到的情况 | 现在可以怎么做 |
 | --- | --- |
-| 我的游戏 | 搜索、平台筛选、收藏、最近游玩、启动、快速创建本地存档快照、Steam 详情；区分移除记录与卸载文件 |
-| 掌机管家 | 存储与 GE-Proton 体检/孤立缓存清理、零配置模拟器探测与批量 ROM 导入、本地存档时光机、SHA-256 校验在线自更新 |
-| 发现 / PC 游戏 | 本地缓存优先、后台更新、分页浏览与游戏详情 |
-| 模拟器游戏 | 按平台浏览，修复 Switch 的 ns / switch 别名匹配 |
-| 来源 | Steam、Flathub、4TU 与原有目录的状态、独立更新和按来源浏览 |
-| 模拟器中心 | 关联本地模拟器、导入 ROM、检查程序、配置与备份管理 |
-| 稍后再玩 | 保存游戏条目及来源与获取方式 |
-| 下载与设置 | 下载队列、路径设置、中英双语切换、库标签融合熔断开关、SteamGridDB Key 与云存档选项 |
+| 下载完成，但解压失败 | 先校验安装包，再选择要重下的压缩包或分卷。其他正常分卷会保留。归档内的文件名和外层包名分开显示。 |
+| 安装时切换了 Steam 账号 | 切回原账号继续。插件会核对快捷方式、启动路径和必要的兼容层配置，核验未通过时保留安装包。 |
+| 两款模拟器游戏的名字相近 | 恢复时按完整 ROM 名匹配。共用存档目录且无法按游戏区分时，先预览受影响的游戏和文件，再确认整个平台的恢复。 |
+| 云端和本地都有进度 | 启动前比较两份进度，选择保留本地或先备份再恢复云端。重新安装后，待处理冲突仍会保留。 |
+| 磁盘空间不足 | 在掌机管家按磁盘查看占用，先预览清理范围。同盘隔离的文件仍占用空间，界面单独显示隔离量和释放量。 |
 
-新增公开来源共 **56 个条目**：10 个 Steam 官方免费游戏入口、26 个 Flathub Linux 游戏、20 个 Switch 自制游戏。跨来源可能重复。新增条目打开上游页面获取，不会自动下载安装或导入 Steam。
+[阅读 1.0.4 变更记录](CHANGELOG-1.0.4.md) · [查看 104 项问题跟踪表](docs/VALIDATION-104.md)
 
-## 开始使用
+## 第一次使用
 
-运行环境：SteamOS、Steam 客户端、[Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader)。当前开发目标是 Steam Deck 的 x86_64 Linux 环境。
+1. 在 x86_64 SteamOS 上安装 [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader)，从上面的正式版页面下载插件 ZIP。
+2. 在 Decky 的开发者设置中选择从 ZIP 安装，选中下载的文件。安装完成后打开快捷访问菜单中的 **DeckHarbor**。
+3. 已有游戏可以从 **我的游戏** 开始。要整理 ROM，先在 **模拟器中心** 关联本机模拟器，再选择自己的 ROM 目录。本地管理无需登录云盘。
 
-1. 使用针对 Steam Deck 构建的插件 ZIP。GitHub 的 **Source code ZIP 不是可直接安装的插件包**。
-2. 在 Decky 开发者设置中选择从 ZIP 安装，具体入口随 Decky 版本变化。
-3. 打开 DeckHarbor，进入“我的游戏”“发现游戏”或“模拟器中心”。
+**从旧版升级前**，请先结束游戏、下载、解压和同步，备份 `~/.local/share/NewFreedeck` 及重要存档。该目录可能含登录凭据，请勿上传。旧版 NewFreedeck 与 DeckHarbor 只启用一个。详见[升级和回退步骤](docs/INSTALL.md)。
 
-从 NewFreedeck 升级：先结束下载并卸载旧插件，再安装 DeckHarbor。保留 `~/.local/share/NewFreedeck` 和游戏目录，新版继续读取已有设置、记录及缓存。不要同时启用两个版本。
+## 在掌机上能做什么
 
-完整说明：[安装与升级](docs/INSTALL.md) · [使用指南](docs/USAGE.md) · [常见问题](docs/FAQ.md)
-
-## 界面预览
-
-| 掌机管家 · 空间与兼容层 | 掌机管家 · 模拟器与 ROM 雷达 |
+| 我的游戏 | 模拟器中心 |
 | --- | --- |
-| ![掌机管家 · 空间与兼容层](docs/screenshots/toolbox-storage.png) | ![掌机管家 · 模拟器与 ROM 雷达](docs/screenshots/toolbox-radar.png) |
+| ![按平台筛选已安装的游戏](docs/screenshots/library.png) | ![检查模拟器程序、关联状态和配置](docs/screenshots/emulators.png) |
+| 搜索、收藏、启动游戏，查看最近游玩和 Steam 详情。移除库记录和卸载游戏文件是两个操作。 | 探测本机模拟器，检查路径与配置，批量导入 ROM。 |
 
-| 掌机管家 · 本地存档时光机 | 掌机管家 · 在线自更新 |
+| 存储管理 | 本地存档时光机 |
 | --- | --- |
-| ![掌机管家 · 本地存档时光机](docs/screenshots/toolbox-saves.png) | ![掌机管家 · 在线自更新](docs/screenshots/toolbox-updates.png) |
+| ![查看存储空间与兼容层占用](docs/screenshots/toolbox-storage.png) | ![查看和恢复本地存档快照](docs/screenshots/toolbox-saves.png) |
+| 检查缓存和兼容层占用，预览可清理项目。 | 创建本地快照，恢复前核对目标游戏和存档位置。 |
 
-| 我的游戏（含一键存档快照） | 设置（双语 · 熔断开关 · SteamGridDB） |
+**发现游戏** 支持按平台和来源浏览，也可以把条目加入“稍后再玩”。Steam、Flathub 和 4TU 条目会打开上游获取页面。旧目录依赖第三方服务，刷新超时时仍可浏览已有缓存，下载链接可能失效。[了解游戏来源](docs/catalog-sources.md)
+
+## 验证范围
+
+1.0.4 在 Steam Deck OLED 上完成了隔离补包、解压和启动文件识别。另用临时 Steam 快捷方式验证了添加、改名、回读和移除。测试包使用合成文件，具体游戏的 Proton 兼容性、启动和读档仍需逐款验证。
+
+| 检查 | 结果 |
 | --- | --- |
-| ![我的游戏](docs/screenshots/library.png) | ![设置](docs/screenshots/settings.png) |
+| 后端回归 | 本机和 Steam Deck 各通过 259 项 |
+| 前端回归 | 40 项通过，类型检查和生产构建通过 |
+| Steam 界面 | 208 次布局测量，10 项交互和 18 项安装及启动前弹窗断言通过 |
 
-| 模拟器中心 | 游戏来源 |
-| --- | --- |
-| ![模拟器中心](docs/screenshots/emulators.png) | ![来源](docs/screenshots/sources.png) |
+界面检查使用 Steam 原生控件、演示数据与合成输入。LCD、实体手柄和纯触屏全流程、双机云同步、实体存储卡热插拔及长时使用仍待验证。[验证记录](docs/VALIDATION.md) · [界面测试结果](tools/ui-review/result-1.0.4.json) · [常见问题](docs/FAQ.md)
 
-更多：[PC 游戏、Switch 自制游戏、详情与 Decky 侧栏（共 14 张 `v0.5.0` 完整预览）](docs/screenshots/README.md)。
+## 开发与贡献
 
-## 当前边界
+前端使用 Node.js 22+ 和 TypeScript，后端使用 Python 3.11+。下载与解压依赖适用于 SteamOS 的 aria2c 和 7zz。原生核心、云存档清单和可选服务凭据的准备方式见[构建与架构](docs/DEVELOPMENT.md)。
 
-- 原有目录依赖上游服务，本次核对存在超时；缓存可浏览不等于旧下载链接可用。
-- 4TU 条目为 Switch 自制游戏，多数面向 NRO / hbmenu，模拟器兼容性未验证。项目不提供商业 ROM、BIOS 或固件。
-- 价格、地区可用性、Proton 与 Deck 兼容性以游戏实际情况为准。
-- 云服务需要自己的账号；公开源码不含 SteamGridDB API Key 或百度应用凭据。
-- 自动化界面检查不能替代游戏模式下的视觉检查和实体手柄实测。
+[贡献指南](CONTRIBUTING.md) · [安全问题与隐私](SECURITY.md) · [来源与许可状态](LICENSE.md) · [第三方说明](THIRD_PARTY_NOTICES.md)
 
-## 开发与验证
-
-```sh
-npm ci
-npm run typecheck
-npm test
-npm run build
-python3 -m pip install -r requirements-dev.txt
-python3 -m unittest discover -s tests -v
-```
-
-下载、解压和可选 Rust 核心需另外准备运行依赖。仓库不提交本机预编译二进制、用户数据或账号缓存。[构建与架构](docs/DEVELOPMENT.md) 说明完整打包方式；[验证记录](docs/VALIDATION.md) 区分已验证和待实测内容。
-
-## 项目与贡献
-
-- [变更记录](CHANGELOG.md)
-- [贡献指南](CONTRIBUTING.md)
-- [安全问题与隐私](SECURITY.md)
-- [游戏来源](docs/catalog-sources.md)
-- [来源与许可状态](LICENSE.md) · [第三方说明](THIRD_PARTY_NOTICES.md)
-
-原始输入为 `NewFreedeck.v.0.3.zip`。该包未附项目总许可证，因此本仓库不对继承代码擅自重新许可；第三方组件按原许可证保留。公开可见不等于已获得任意再分发许可，详见许可说明。
+DeckHarbor 基于 NewFreedeck v0.3 独立开发，与 Valve、Decky 及原项目无官方隶属关系。项目不提供商业 ROM、BIOS 或固件。继承代码的整体授权范围仍待核实，第三方组件保留各自的许可与署名。
