@@ -15,3 +15,15 @@
 代码中的参考链接仍保留。有关 Steam、Flathub、4TU 的接口和获取方式见 docs/catalog-sources.md。
 
 第三方标识只用于识别兼容平台和来源，不可把本项目说明理解为这些项目对 DeckHarbor 的认证。若需重新发布包含二进制和资源的安装包，请先逐项确认对应版本的分发条件。
+
+## 1.0.4 运行文件
+
+发布包沿用 v0.5.3 的 Linux x86_64 运行文件。归档内的 `defaults/licenses/` 保留 aria2 与 7-Zip 上游许可文本。可在 [v1.0.4 发布页](https://github.com/lsaac1208/DeckHarbor/releases/tag/v1.0.4) 获取同版本上游源码。
+
+| 运行文件 | 上游版本及来源 | 许可文本 |
+| --- | --- | --- |
+| aria2c | [aria2 1.36.0](https://github.com/aria2/aria2/releases/tag/release-1.36.0) | [GPL](defaults/licenses/aria2-COPYING.txt) |
+| 7zz | [7-Zip 24.08](https://github.com/ip7z/7zip/releases/tag/24.08) · Igor Pavlov | [许可说明](defaults/licenses/7zip-License.txt) · [LGPL](defaults/licenses/7zip-LGPL.txt) · [unRAR](defaults/licenses/7zip-unRarLicense.txt) |
+| libnewfreedeck_core.so | [项目原生核心](https://github.com/lsaac1208/DeckHarbor/tree/v1.0.4/newfreedeck_core) | 见 [项目来源与许可说明](LICENSE.md) |
+
+上游源码归档按原样提供。历史二进制的完整构建参数未随包提供，尚未验证可逐字节复现。

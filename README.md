@@ -3,13 +3,9 @@
 在 Steam Deck 游戏模式里管理 PC 游戏、模拟器和存档。用手柄查看安装进度、修复 Steam 入口，或在切换存档前先留一份本地快照。
 
 [![构建与测试](https://github.com/lsaac1208/DeckHarbor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lsaac1208/DeckHarbor/actions/workflows/ci.yml)
-**[下载已发布的插件](https://github.com/lsaac1208/DeckHarbor/releases/latest)** · [安装与升级](docs/INSTALL.md) · [使用指南](docs/USAGE.md) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/lsaac1208/DeckHarbor/issues/new/choose)
+**[下载 v1.0.4 安装包](https://github.com/lsaac1208/DeckHarbor/releases/download/v1.0.4/DeckHarbor.v.1.0.4.zip)** · [版本说明](https://github.com/lsaac1208/DeckHarbor/releases/tag/v1.0.4) · [安装与升级](docs/INSTALL.md) · [使用指南](docs/USAGE.md) · [反馈问题](https://github.com/lsaac1208/DeckHarbor/issues/new/choose)
 
-> **版本选择**
->
-> 想直接安装，请在 [Releases](https://github.com/lsaac1208/DeckHarbor/releases) 中选择 `DeckHarbor.v.*.zip`。当前最新正式版为 **v0.5.3**。
->
-> `main` 分支提供 **1.0.4 候选版源码**，请按[构建指南](docs/DEVELOPMENT.md)准备依赖并打包。GitHub 自动生成的 `Source code (zip)` 缺少运行文件，无法直接装入 Decky。
+> **Steam Deck 安装**　下载 `DeckHarbor.v.1.0.4.zip`，在 Decky 开发者设置中选择从 ZIP 安装。[SHA-256 校验文件](https://github.com/lsaac1208/DeckHarbor/releases/download/v1.0.4/DeckHarbor.v.1.0.4.zip.sha256) 与安装包放在同一目录即可按[说明](docs/INSTALL.md)校验。GitHub 自动生成的 `Source code (zip)` 缺少运行文件，无法直接安装。
 
 ![在 DeckHarbor 发现页按平台浏览游戏](docs/screenshots/discover.png)
 
@@ -29,9 +25,11 @@
 
 ## 第一次使用
 
-1. 在 x86_64 SteamOS 上安装 [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader)，从上面的正式版页面下载插件 ZIP。
+1. 在 x86_64 SteamOS 上安装 [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader)，通过上方链接下载插件 ZIP。
 2. 在 Decky 的开发者设置中选择从 ZIP 安装，选中下载的文件。安装完成后打开快捷访问菜单中的 **DeckHarbor**。
 3. 已有游戏可以从 **我的游戏** 开始。要整理 ROM，先在 **模拟器中心** 关联本机模拟器，再选择自己的 ROM 目录。本地管理无需登录云盘。
+
+**在线升级**　已使用 DeckHarbor 的玩家也可以在「掌机管家 → 版本更新」中检查更新。[查看历次变更](CHANGELOG.md)
 
 **从旧版升级前**，请先结束游戏、下载、解压和同步，备份 `~/.local/share/NewFreedeck` 及重要存档。该目录可能含登录凭据，请勿上传。旧版 NewFreedeck 与 DeckHarbor 只启用一个。详见[升级和回退步骤](docs/INSTALL.md)。
 
@@ -51,7 +49,7 @@
 
 ## 验证范围
 
-1.0.4 在 Steam Deck OLED 上完成了隔离补包、解压和启动文件识别。另用临时 Steam 快捷方式验证了添加、改名、回读和移除。测试包使用合成文件，具体游戏的 Proton 兼容性、启动和读档仍需逐款验证。
+1.0.4 候选版在 Steam Deck OLED 上完成了隔离补包、解压和启动文件识别。另用临时 Steam 快捷方式验证了添加、改名、回读和移除。测试包使用合成文件，具体游戏的 Proton 兼容性、启动和读档仍需逐款验证。
 
 | 检查 | 结果 |
 | --- | --- |

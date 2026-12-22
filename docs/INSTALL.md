@@ -6,13 +6,13 @@
 
 ### 安装已发布版本
 
-从 [GitHub Releases](https://github.com/lsaac1208/DeckHarbor/releases/latest) 下载发布资产中的 `DeckHarbor.v.*.zip` 以及同名的 `.sha256` 文件。在下载目录用 `sha256sum -c DeckHarbor.v.0.5.3.zip.sha256` 校验，版本号按下载的文件名替换。校验通过后，在 Decky 开发者选项里选择「从 ZIP 安装」。请保留压缩包原样。
+从 [GitHub Releases](https://github.com/lsaac1208/DeckHarbor/releases/latest) 下载发布资产中的 `DeckHarbor.v.*.zip` 以及同名的 `.sha256` 文件。在下载目录用 `sha256sum -c DeckHarbor.v.1.0.4.zip.sha256` 校验，版本号按下载的文件名替换。校验通过后，在 Decky 开发者选项里选择「从 ZIP 安装」。请保留压缩包原样。
 
-### 构建 1.0.4 候选版
+### 从源码构建 1.0.4
 
-当前 `main` 分支包含 1.0.4 的源码。请按[构建指南](DEVELOPMENT.md)准备运行依赖并生成 `DeckHarbor.v.1.0.4.zip`，随后按上面的步骤安装。插件 ZIP 的根目录应为 `DeckHarbor/`，包含 `plugin.json`、`main.py`、`dist/`、`py_modules/`、`defaults/`（含 Linux 版 `aria2c` 和 `7zz`）与 `build_manifest.json`。GitHub 自动打包的源码 ZIP 无法直接安装。
+使用 [v1.0.4 标签](https://github.com/lsaac1208/DeckHarbor/tree/v1.0.4) 对应的源码。请按[构建指南](DEVELOPMENT.md)准备运行依赖并生成 `DeckHarbor.v.1.0.4.zip`，随后按上面的步骤安装。插件 ZIP 的根目录应为 `DeckHarbor/`，包含 `plugin.json`、`main.py`、`dist/`、`py_modules/`、`defaults/`（含 Linux 版 `aria2c` 和 `7zz`）与 `build_manifest.json`。GitHub 自动打包的源码 ZIP 无法直接安装。
 
-安装候选版后，打开设置核对版本为 `1.0.4`，并检查是否出现混装提示。以下迁移和构建检查说明适用于候选版。
+安装完成后，打开设置核对版本为 `1.0.4`，并检查是否出现混装提示。以下迁移和构建检查说明适用于 1.0.4。
 
 ## 从 0.5.4+ / 0.9.0 或 NewFreedeck 升级
 
